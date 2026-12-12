@@ -7,51 +7,23 @@ local lp = game.Players.LocalPlayer
 local rep = game:GetService("ReplicatedStorage")
 local rf = game:GetService("ReplicatedFirst")
 
--- 1. kill shared.r (all slots, safe rawset)
-pcall(function()
-    if type(getrenv) ~= "function" then return end
-    local token = 0
-    for d in tostring(game.JobId or ""):gmatch("%d") do
-        token = (token * 31 + (d:byte() - 48)) % 32 + 1
-    end
-    local genv = getrenv()
-    local shared_t = rawget(genv, "shared")
-    if type(shared_t) ~= "table" then return end
-    local sr = rawget(shared_t, "r")
-    if type(sr) ~= "table" then return end
-    local noop = function() return nil end
-    for i = 1, 32 do
-        if type(rawget(sr, i)) == "function" then
-            rawset(sr, i, noop)
-        end
-    end
-end)
-
--- 2. DESTROY the AC scripts to stop the spam
+-- only real AC scripts. camera / combat / controller scripts are left alone.
 local ac_names = {
     ["LocalScript3"] = true,
-    ["MiscellaneousController"] = true,
     ["CameraSecurity"] = true,
-    ["CameraController"] = true,
-    ["ReplicatedController"] = true,
-    ["ClientFighter"] = true,
 }
 
 local function kill_ac_script(obj)
     if obj and (obj:IsA("LocalScript") or obj:IsA("ModuleScript")) and ac_names[obj.Name] then
-        obj:Destroy()
+        pcall(function() obj:Destroy() end)
     end
 end
 
--- initial scan
-for _, v in ipairs(rf:GetDescendants()) do
-    kill_ac_script(v)
-end
-
--- catch reloads
+-- one pass + catch new ones. no watchdog loop re-destroying things every 2s.
+for _, v in ipairs(rf:GetDescendants()) do kill_ac_script(v) end
 rf.DescendantAdded:Connect(kill_ac_script)
 
--- 3. pre-place fake ClientAlert
+-- fake ClientAlert so AC fire calls don't error. no connection cutting.
 local alert_parents = {
     lp,
     lp:FindFirstChildOfClass("PlayerGui"),
@@ -63,81 +35,11 @@ for _, parent in ipairs(alert_parents) do
     if parent and not parent:FindFirstChild("ClientAlert") then
         local clone = Instance.new("RemoteEvent")
         clone.Name = "ClientAlert"
-        pcall(function() clone.OnClientEvent:Connect(function() end) end)
         pcall(function() clone.Parent = parent end)
     end
 end
 
--- 4. cut AC remote connections
-local function is_ac_name(name)
-    if type(name) ~= "string" then return false end
-    local n = string.lower(name)
-    return n == "remoteevent"
-        or string.find(n, "cheat", 1, true) ~= nil
-        or string.find(n, "anti", 1, true) ~= nil
-        or string.find(n, "security", 1, true) ~= nil
-        or string.find(n, "report", 1, true) ~= nil
-        or string.find(n, "detect", 1, true) ~= nil
-        or string.find(n, "flag", 1, true) ~= nil
-        or string.find(n, "sentry", 1, true) ~= nil
-        or string.find(n, "clientalert", 1, true) ~= nil
-        or string.find(n, "guard", 1, true) ~= nil
-end
-
-local function find_ac_remotes()
-    local out = {}
-    local folder = rep:FindFirstChild("Remotes")
-    if not folder then return out end
-    local ok, list = pcall(function() return folder:GetDescendants() end)
-    if not ok or type(list) ~= "table" then return out end
-    for _, v in ipairs(list) do
-        local ok_a, is_re = pcall(function() return v:IsA("RemoteEvent") end)
-        if ok_a and is_re then
-            local ok_n, name = pcall(function() return v.Name end)
-            if ok_n and is_ac_name(name) then
-                out[#out + 1] = v
-            end
-        end
-    end
-    return out
-end
-
-local function cut_conns(r)
-    if type(getconnections) ~= "function" then return end
-    local ok, conns = pcall(getconnections, r.OnClientEvent)
-    if not ok or type(conns) ~= "table" then return end
-    for _, c in ipairs(conns) do
-        pcall(function() c:Disconnect() end)
-        pcall(function() c:Disable() end)
-    end
-end
-
-local watched = {}
-local function watch(r)
-    if watched[r] then return end
-    watched[r] = true
-    cut_conns(r)
-end
-
-for _, r in ipairs(find_ac_remotes()) do watch(r) end
-
--- 5. watchdog
-task.spawn(function()
-    while true do
-        task.wait(2)
-        pcall(function()
-            for _, v in ipairs(rf:GetDescendants()) do kill_ac_script(v) end
-            for _, r in ipairs(find_ac_remotes()) do watch(r) end
-        end)
-        for r in pairs(watched) do
-            pcall(function()
-                if r.Parent then cut_conns(r) end
-            end)
-        end
-    end
-end)
-
-print("[MSAC v5.3] loaded — AC scripts destroyed, console should be clean")
+print("[MSAC v5.3] loaded, non-destructive mode")
 -- ============================================================================
 -- DEVKAGE v5.3.00 FULL UI / LUA X / AURA REPAIR + MASKSHARD PAYLOAD
 -- Login GUI runs first; successful login executes the embedded DevKage build.
