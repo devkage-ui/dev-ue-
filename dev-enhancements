@@ -1,32 +1,17 @@
 --!nocheck
 -- ============================================================
--- Upgraded AC Bypass (Server-Safe)
--- Based on your original bypass, fixed to prevent freezes & bans
+-- Maskshard Bypass v6.1 (Clean)
+-- No remote modification, no silent kicks, no freezes
 -- ============================================================
 
 local env = (type(getgenv) == "function") and getgenv() or _G
-if not rawget(env, "\0MSAC_UPGRADE") then
-    rawset(env, "\0MSAC_UPGRADE", true)
+if not rawget(env, "\0MSACv61") then
+    rawset(env, "\0MSACv61", true)
 
     local lp = game.Players.LocalPlayer
     local rep = game:GetService("ReplicatedStorage")
     local rf  = game:GetService("ReplicatedFirst")
-    
-    local cc = (type(checkcaller) == "function") and checkcaller or function() return true end
     local nc = (type(newcclosure) == "function") and newcclosure or function(f) return f end
-
-    local ac = {
-        "LocalScript3", "MiscellaneousController", "CameraSecurity",
-        "CameraController", "ReplicatedController", "ClientFighter",
-    }
-
-    local function isAcSource(s)
-        if type(s) ~= "string" then return false end
-        for _, v in ipairs(ac) do
-            if s:find(v, 1, true) then return true end
-        end
-        return false
-    end
 
     -- 1. Kill reporter via rawset (No hookfunction = No freeze)
     pcall(function()
@@ -48,40 +33,30 @@ if not rawget(env, "\0MSAC_UPGRADE") then
         end
     end)
 
-    -- 2. Fake ClientAlert
+    -- 2. Pre-place Fake ClientAlert
     local fakeAlert = Instance.new("RemoteEvent")
     fakeAlert.Name = "ClientAlert"
     fakeAlert.OnClientEvent:Connect(function() end)
     pcall(function() fakeAlert.Parent = lp end)
 
-    -- 3. Destroy AC Scripts (Stops the console spam)
+    -- 3. Destroy AC Scripts (Stops console spam)
+    local ac = { ["LocalScript3"]=true, ["MiscellaneousController"]=true, ["CameraSecurity"]=true, ["CameraController"]=true, ["ReplicatedController"]=true, ["ClientFighter"]=true }
     local function killAc(v)
-        if (v:IsA("LocalScript") or v:IsA("ModuleScript")) and isAcSource(v.Name) then
+        if v and (v:IsA("LocalScript") or v:IsA("ModuleScript")) and ac[v.Name] then
             v:Destroy()
         end
     end
     for _, v in ipairs(rf:GetDescendants()) do pcall(killAc, v) end
     rf.DescendantAdded:Connect(killAc)
 
-    -- 4. Find and Cut AC Remotes
-    local watchedRemotes = {}
-    
+    -- 4. Cut AC Remotes (No __namecall hook, just connection cutting)
     local function isAcRemote(name)
         if type(name) ~= "string" then return false end
         local n = name:lower()
-        return n == "remoteevent" or n:find("cheat") or n:find("anti") or n:find("security") or n:find("report") or n:find("detect")
+        return n:find("cheat") or n:find("anti") or n:find("security") or n:find("report") or n:find("detect") or n:find("clientalert")
     end
 
-    local function findEv()
-        local folder = rep:FindFirstChild("Remotes")
-        if not folder then return nil end
-        for _, v in ipairs(folder:GetDescendants()) do
-            if v:IsA("RemoteEvent") and isAcRemote(v.Name) then
-                return v
-            end
-        end
-    end
-
+    local watched = {}
     local function cutConns(remote)
         if not remote or type(getconnections) ~= "function" then return end
         local ok, conns = pcall(getconnections, remote.OnClientEvent)
@@ -90,78 +65,35 @@ if not rawget(env, "\0MSAC_UPGRADE") then
             pcall(function() c:Disconnect() end) 
             pcall(function() c:Disable() end)
         end
-        watchedRemotes[remote] = true
+        watched[remote] = true
     end
 
-    local ev = findEv()
-    if ev then cutConns(ev) end
+    local folder = rep:FindFirstChild("Remotes")
+    if folder then
+        for _, v in ipairs(folder:GetDescendants()) do
+            if v:IsA("RemoteEvent") and isAcRemote(v.Name) then cutConns(v) end
+        end
+    end
 
+    -- 5. Watchdog (Keep AC dead)
     task.spawn(function()
         while true do
             task.wait(2)
             pcall(function()
-                local currentEv = findEv()
-                if currentEv and not watchedRemotes[currentEv] then
-                    cutConns(currentEv)
+                local f = rep:FindFirstChild("Remotes")
+                if f then
+                    for _, v in ipairs(f:GetDescendants()) do
+                        if v:IsA("RemoteEvent") and isAcRemote(v.Name) and not watched[v] then cutConns(v) end
+                    end
                 end
-                for r in pairs(watchedRemotes) do
+                for r in pairs(watched) do
                     if r.Parent then cutConns(r) end
                 end
             end)
         end
     end)
 
-    -- 5. Namecall Hook (Clamps Bad Data, Kills Kicks)
-    -- This is what bypasses server checks. It edits the CFrame/Vector3 
-    -- arguments before they are sent to the server.
-    if type(hookmetamethod) == "function" then
-        pcall(function()
-            local oldNc
-            oldNc = hookmetamethod(game, "__namecall", nc(function(self, ...)
-                if cc() then return oldNc(self, ...) end
-                local m = getnamecallmethod()
-
-                if m == "Kick" and self == lp then return nil end
-                
-                if m == "WaitForChild" or m == "FindFirstChild" then
-                    if (...) == "ClientAlert" then return fakeAlert end
-                end
-
-                if m == "FireServer" or m == "InvokeServer" then
-                    if watchedRemotes[self] then return nil end
-
-                    -- Server-Side Check Bypass: Clamp Vector3 and CFrame arguments
-                    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
-                    if root then
-                        local args = { ... }
-                        local modified = false
-                        for i, v in ipairs(args) do
-                            if typeof(v) == "Vector3" then
-                                local dist = (v - root.Position).Magnitude
-                                if dist > 15 then
-                                    args[i] = root.Position + (v - root.Position).Unit * 15
-                                    modified = true
-                                end
-                            elseif typeof(v) == "CFrame" then
-                                local dist = (v.Position - root.Position).Magnitude
-                                if dist > 15 then
-                                    args[i] = CFrame.new(root.Position) * v.Rotation
-                                    modified = true
-                                end
-                            end
-                        end
-                        if modified then
-                            return oldNc(self, table.unpack(args))
-                        end
-                    end
-                end
-
-                return oldNc(self, ...)
-            end))
-        end)
-    end
-
-    print("[AC Bypass] Upgraded Server-Safe Bypass Loaded")
+    print("[MSAC v6.1] Loaded — clean, no remote modification")
 end
 -- MUE stable memory-only build: diagnostic instrumentation removed.
 if game.GameId ~= 6035872082 then
