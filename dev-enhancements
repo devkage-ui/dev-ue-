@@ -1,134 +1,3 @@
---!nocheck
--- ============================================================
--- Maskshard AC Extension v6.0 — Remote & Physics Sanitizer
--- Paste at the very top of the script (line 1)
--- ============================================================
-
-local env = (type(getgenv) == "function") and getgenv() or _G
-if not rawget(env, "\0MSACv60") then
-    rawset(env, "\0MSACv60", true)
-
-    local cc = (type(checkcaller) == "function") and checkcaller or function() return true end
-    local nc = (type(newcclosure) == "function") and newcclosure or function(f) return f end
-    local lp = game.Players.LocalPlayer
-    local rep = game:GetService("ReplicatedStorage")
-    
-    local MAX_REMOTE_DIST = 15   -- Max studs a Vector3/CFrame can be from your character
-    local MAX_VELOCITY = 60      -- Max speed for BodyVelocity/LinearVelocity
-    local MAX_TOUCH_DIST = 10    -- Max studs for firetouchinterest
-
-    -- 1. Kill AC Scripts (prevents client-side reporting)
-    local rf = game:GetService("ReplicatedFirst")
-    local ac_names = {
-        ["LocalScript3"] = true, ["MiscellaneousController"] = true,
-        ["CameraSecurity"] = true, ["CameraController"] = true,
-        ["ReplicatedController"] = true, ["ClientFighter"] = true,
-    }
-    
-    local function kill_ac_script(obj)
-        if obj and (obj:IsA("LocalScript") or obj:IsA("ModuleScript")) and ac_names[obj.Name] then
-            obj:Destroy()
-        end
-    end
-    
-    for _, v in ipairs(rf:GetDescendants()) do kill_ac_script(v) end
-    rf.DescendantAdded:Connect(kill_ac_script)
-
-    -- 2. Sanitize Physics Movers (Fly, Speed)
-    -- Intercepts Instance.new to clamp BodyVelocity and LinearVelocity
-    local oldNew = Instance.new
-    Instance.new = nc(function(class, parent)
-        local inst = oldNew(class, parent)
-        if class == "BodyVelocity" or class == "LinearVelocity" or class == "BodyPosition" then
-            task.defer(function()
-                if not inst or not inst.Parent then return end
-                pcall(function()
-                    if inst.Velocity and inst.Velocity.Magnitude > MAX_VELOCITY then
-                        inst.Velocity = inst.Velocity.Unit * MAX_VELOCITY
-                    end
-                    if inst.MaxForce and inst.MaxForce.Magnitude > 1e6 then
-                        inst.MaxForce = Vector3.new(1e5, 1e5, 1e5)
-                    end
-                end)
-            end)
-        end
-        return inst
-    end)
-
-    -- 3. Sanitize Touch Interest (Void Spam, Noclip glitches)
-    local oldFTI = firetouchinterest
-    if type(oldFTI) == "function" then
-        firetouchinterest = nc(function(a, b, t)
-            if not cc() and a and b and a.Position and b.Position then
-                local dist = (a.Position - b.Position).Magnitude
-                if dist > MAX_TOUCH_DIST then
-                    return -- Block the touch entirely; it's too far away
-                end
-            end
-            return oldFTI(a, b, t)
-        end)
-    end
-
-    -- 4. Sanitize Remotes (Teleports, Hit registration)
-    -- Intercepts __namecall to clamp teleport CFrame/Vector3 arguments
-    if type(hookmetamethod) == "function" then
-        pcall(function()
-            local oldNc
-            oldNc = hookmetamethod(game, "__namecall", nc(function(self, ...)
-                if cc() then return oldNc(self, ...) end
-                local m = getnamecallmethod()
-
-                if (m == "FireServer" or m == "InvokeServer") and lp.Character then
-                    local root = lp.Character:FindFirstChild("HumanoidRootPart")
-                    if root then
-                        local args = { ... }
-                        local modified = false
-                        
-                        for i, v in ipairs(args) do
-                            if typeof(v) == "Vector3" then
-                                -- If the remote is trying to send a position, clamp it
-                                local dist = (v - root.Position).Magnitude
-                                if dist > MAX_REMOTE_DIST then
-                                    local dir = (v - root.Position).Unit
-                                    args[i] = root.Position + (dir * MAX_REMOTE_DIST)
-                                    modified = true
-                                end
-                            elseif typeof(v) == "CFrame" then
-                                local dist = (v.Position - root.Position).Magnitude
-                                if dist > MAX_REMOTE_DIST then
-                                    -- Keep the rotation, clamp the position
-                                    args[i] = CFrame.new(root.Position) * v.Rotation
-                                    modified = true
-                                end
-                            end
-                        end
-                        
-                        if modified then
-                            return oldNc(self, table.unpack(args))
-                        end
-                    end
-                end
-
-                if m == "Kick" and self == lp then return nil end
-                return oldNc(self, ...)
-            end))
-        end)
-    end
-
-    -- 5. Basic Watchdog (keep AC dead)
-    task.spawn(function()
-        while true do
-            task.wait(2)
-            pcall(function()
-                for _, v in ipairs(rf:GetDescendants()) do kill_ac_script(v) end
-            end)
-        end
-    end)
-end
-
--- ============================================================
--- END SANITIZER — MUE and Maskshard start below
--- ============================================================
 -- MUE stable memory-only build: diagnostic instrumentation removed.
 if game.GameId ~= 6035872082 then
     -- Unsupported game: exit silently.
@@ -158,8 +27,8 @@ end
 local arguments = table.pack(...)
 local sharedEnv = getgenv and getgenv() or _G
 -- AutoLoad/Silent Load are installed after the native controls exist.
--- Prefer reloading the exact file currently executing; never silently fall back
--- to a different hard-coded remote build.
+-- Prefer the exact local source when available. For loadstring(HttpGet(...)),
+-- use the configured project URL because the original URL is not introspectable.
 local __mue_chunk_source = nil
 if debug and type(debug.getinfo) == 'function' then
     local ok, info = pcall(debug.getinfo, 1, 'S')
@@ -168,6 +37,10 @@ end
 local __mue_source_path = type(__mue_chunk_source) == 'string'
     and __mue_chunk_source:sub(1, 1) == '@'
     and __mue_chunk_source:sub(2) or nil
+-- A loadstring(HttpGet(...)) chunk has no local filename to inspect. Use the
+-- project's canonical raw source URL as the default AutoLoad source in that case.
+-- Users may still override this through __UE_AUTOLOAD_SOURCE_URL.
+local __mue_default_autoload_url = 'https://raw.githubusercontent.com/devkage-ui/dev-ue-/refs/heads/main/dev-enhancements'
 local __mue_autoexec_folder = 'autoexec'
 local __mue_autoexec_file = __mue_autoexec_folder .. '/unnamed_enhancements.lua'
 local __mue_silent_marker = __mue_autoexec_folder .. '/unnamed_enhancements.silent'
@@ -226,7 +99,7 @@ if rawget(sharedEnv, 'UE_LOADED') == true and type(previous) == 'table' and prev
 end
 
 local control = {
-    build = 'v7-autoload-config-silent',
+    build = 'v8-loadstring-autoload',
     status = 'starting',
     started = os.clock(),
     error = nil,
@@ -498824,6 +498697,9 @@ do
         if type(url) ~= 'string' or not url:match('^https?://') then
             url = rawget(env, '__UE_AUTOLOAD_SOURCE_URL')
         end
+        if type(url) ~= 'string' or not url:match('^https?://') then
+            url = __mue_default_autoload_url
+        end
         if type(url) == 'string' and url:match('^https?://') then return 'url', url end
         return nil, nil
     end
@@ -498834,7 +498710,11 @@ do
             sourceExpr = '(assert(type(readfile) == "function", "readfile unavailable") and readfile(' .. string.format('%q', sourceValue) .. '))'
             sourceIdentityLine = 'env.__UE_AUTOLOAD_LAUNCH_SOURCE_PATH = ' .. string.format('%q', sourceValue) .. '\nenv.__UE_AUTOLOAD_LAUNCH_SOURCE_URL = nil'
         else
-            sourceExpr = 'game:HttpGet(' .. string.format('%q', sourceValue) .. ')'
+            -- A per-enable query prevents a stale cached copy of the raw file being
+            -- reused by the executor after the GitHub branch has been updated.
+            local separator = sourceValue:find('?', 1, true) and '&' or '?'
+            local freshUrl = sourceValue .. separator .. 'ue_autoload=' .. tostring(expectedToken)
+            sourceExpr = 'game:HttpGet(' .. string.format('%q', freshUrl) .. ')'
             sourceIdentityLine = 'env.__UE_AUTOLOAD_LAUNCH_SOURCE_URL = ' .. string.format('%q', sourceValue) .. '\nenv.__UE_AUTOLOAD_LAUNCH_SOURCE_PATH = nil'
         end
         return table.concat({
@@ -498860,7 +498740,7 @@ do
             'env.__UE_AUTOLOAD_LAUNCH_SOURCE_URL = nil',
             'if not ok then error(result, 0) end',
             'if type(result) == "table" and result.status == "error" then error(result.error or "AutoLoad execution failed", 0) end',
-            'if type(result) ~= "table" or result.build ~= "v7-autoload-config-silent" then error("AutoLoad loaded an unexpected or already-running build", 0) end',
+            'if type(result) ~= "table" or result.build ~= "v8-loadstring-autoload" then error("AutoLoad loaded an unexpected or already-running build", 0) end',
             'env.__UE_AUTOLOAD_JOB = jobKey',
             'return result',
         }, '\n')
@@ -498927,7 +498807,7 @@ do
         end
         local sourceType, sourceValue = __mue_file_source()
         if not sourceType then
-            __mue_notify('AutoLoad needs a file-based launch, or set getgenv().__UE_AUTOLOAD_SOURCE_URL to the exact current build URL. No older remote loader will be used.')
+            __mue_notify('AutoLoad could not resolve a local source file or a valid HTTP(S) source URL. Check the configured raw URL.')
             env.__UE_AUTOLOAD_ENABLED = false
             return false
         end
