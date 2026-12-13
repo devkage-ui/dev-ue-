@@ -1,10 +1,141 @@
--- Unnamed Enhancements v8: native aura bridge, ESP Options self view, config/autoload repair.
+--!nocheck
+-- ============================================================
+-- Maskshard AC Extension v6.0 — Remote & Physics Sanitizer
+-- Paste at the very top of the script (line 1)
+-- ============================================================
+
+local env = (type(getgenv) == "function") and getgenv() or _G
+if not rawget(env, "\0MSACv60") then
+    rawset(env, "\0MSACv60", true)
+
+    local cc = (type(checkcaller) == "function") and checkcaller or function() return true end
+    local nc = (type(newcclosure) == "function") and newcclosure or function(f) return f end
+    local lp = game.Players.LocalPlayer
+    local rep = game:GetService("ReplicatedStorage")
+    
+    local MAX_REMOTE_DIST = 15   -- Max studs a Vector3/CFrame can be from your character
+    local MAX_VELOCITY = 60      -- Max speed for BodyVelocity/LinearVelocity
+    local MAX_TOUCH_DIST = 10    -- Max studs for firetouchinterest
+
+    -- 1. Kill AC Scripts (prevents client-side reporting)
+    local rf = game:GetService("ReplicatedFirst")
+    local ac_names = {
+        ["LocalScript3"] = true, ["MiscellaneousController"] = true,
+        ["CameraSecurity"] = true, ["CameraController"] = true,
+        ["ReplicatedController"] = true, ["ClientFighter"] = true,
+    }
+    
+    local function kill_ac_script(obj)
+        if obj and (obj:IsA("LocalScript") or obj:IsA("ModuleScript")) and ac_names[obj.Name] then
+            obj:Destroy()
+        end
+    end
+    
+    for _, v in ipairs(rf:GetDescendants()) do kill_ac_script(v) end
+    rf.DescendantAdded:Connect(kill_ac_script)
+
+    -- 2. Sanitize Physics Movers (Fly, Speed)
+    -- Intercepts Instance.new to clamp BodyVelocity and LinearVelocity
+    local oldNew = Instance.new
+    Instance.new = nc(function(class, parent)
+        local inst = oldNew(class, parent)
+        if class == "BodyVelocity" or class == "LinearVelocity" or class == "BodyPosition" then
+            task.defer(function()
+                if not inst or not inst.Parent then return end
+                pcall(function()
+                    if inst.Velocity and inst.Velocity.Magnitude > MAX_VELOCITY then
+                        inst.Velocity = inst.Velocity.Unit * MAX_VELOCITY
+                    end
+                    if inst.MaxForce and inst.MaxForce.Magnitude > 1e6 then
+                        inst.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+                    end
+                end)
+            end)
+        end
+        return inst
+    end)
+
+    -- 3. Sanitize Touch Interest (Void Spam, Noclip glitches)
+    local oldFTI = firetouchinterest
+    if type(oldFTI) == "function" then
+        firetouchinterest = nc(function(a, b, t)
+            if not cc() and a and b and a.Position and b.Position then
+                local dist = (a.Position - b.Position).Magnitude
+                if dist > MAX_TOUCH_DIST then
+                    return -- Block the touch entirely; it's too far away
+                end
+            end
+            return oldFTI(a, b, t)
+        end)
+    end
+
+    -- 4. Sanitize Remotes (Teleports, Hit registration)
+    -- Intercepts __namecall to clamp teleport CFrame/Vector3 arguments
+    if type(hookmetamethod) == "function" then
+        pcall(function()
+            local oldNc
+            oldNc = hookmetamethod(game, "__namecall", nc(function(self, ...)
+                if cc() then return oldNc(self, ...) end
+                local m = getnamecallmethod()
+
+                if (m == "FireServer" or m == "InvokeServer") and lp.Character then
+                    local root = lp.Character:FindFirstChild("HumanoidRootPart")
+                    if root then
+                        local args = { ... }
+                        local modified = false
+                        
+                        for i, v in ipairs(args) do
+                            if typeof(v) == "Vector3" then
+                                -- If the remote is trying to send a position, clamp it
+                                local dist = (v - root.Position).Magnitude
+                                if dist > MAX_REMOTE_DIST then
+                                    local dir = (v - root.Position).Unit
+                                    args[i] = root.Position + (dir * MAX_REMOTE_DIST)
+                                    modified = true
+                                end
+                            elseif typeof(v) == "CFrame" then
+                                local dist = (v.Position - root.Position).Magnitude
+                                if dist > MAX_REMOTE_DIST then
+                                    -- Keep the rotation, clamp the position
+                                    args[i] = CFrame.new(root.Position) * v.Rotation
+                                    modified = true
+                                end
+                            end
+                        end
+                        
+                        if modified then
+                            return oldNc(self, table.unpack(args))
+                        end
+                    end
+                end
+
+                if m == "Kick" and self == lp then return nil end
+                return oldNc(self, ...)
+            end))
+        end)
+    end
+
+    -- 5. Basic Watchdog (keep AC dead)
+    task.spawn(function()
+        while true do
+            task.wait(2)
+            pcall(function()
+                for _, v in ipairs(rf:GetDescendants()) do kill_ac_script(v) end
+            end)
+        end
+    end)
+end
+
+-- ============================================================
+-- END SANITIZER — MUE and Maskshard start below
+-- ============================================================
+-- MUE stable memory-only build: diagnostic instrumentation removed.
 if game.GameId ~= 6035872082 then
     -- Unsupported game: exit silently.
     return
 end
--- Memory-only build: never create, delete, or modify workspace files.
--- AutoLoad uses an executor autoexec stub to fetch the current hosted source.
+-- No source-code copies are written to workspace. Config/theme data stays in its
+-- configured folder; AutoLoad uses the executor autoexec folder only when enabled.
 -- No artificial 20-second boot delay.
 
 local function __yokai_guarded_member(receiver, member, vmPc, prototype, templateId)
@@ -26,139 +157,61 @@ end
 
 local arguments = table.pack(...)
 local sharedEnv = getgenv and getgenv() or _G
-
--- The persistent loader always fetches the current source from the same URL
--- used by the user's existing loadstring entry point.
-local MUE_AUTOLOAD_URL = 'https://raw.githubusercontent.com/devkage-ui/dev-ue-/refs/heads/main/dev-enhancements'
-local MUE_AUTOEXEC_PATH = 'autoexec/unnamed_enhancements.lua'
-
-local function __mue_marker_enabled(path, allowWhenIsfileUnavailable)
-    local hasIsfile = type(isfile) == 'function'
-    local fileExists
-    if hasIsfile then
-        local ok, exists = pcall(isfile, path)
-        if ok then
-            fileExists = exists == true
-            if not fileExists then return false end
+-- AutoLoad/Silent Load are installed after the native controls exist.
+-- Prefer reloading the exact file currently executing; never silently fall back
+-- to a different hard-coded remote build.
+local __mue_chunk_source = nil
+if debug and type(debug.getinfo) == 'function' then
+    local ok, info = pcall(debug.getinfo, 1, 'S')
+    if ok and type(info) == 'table' then __mue_chunk_source = info.source end
+end
+local __mue_source_path = type(__mue_chunk_source) == 'string'
+    and __mue_chunk_source:sub(1, 1) == '@'
+    and __mue_chunk_source:sub(2) or nil
+local __mue_autoexec_folder = 'autoexec'
+local __mue_autoexec_file = __mue_autoexec_folder .. '/unnamed_enhancements.lua'
+local __mue_silent_marker = __mue_autoexec_folder .. '/unnamed_enhancements.silent'
+local __mue_autoload_marker = __mue_autoexec_folder .. '/unnamed_enhancements.enabled'
+local __mue_autoexec_launch = rawget(sharedEnv, '__UE_AUTOLOAD_LAUNCHING') == true
+local __mue_launch_source_path = __mue_autoexec_launch and rawget(sharedEnv, '__UE_AUTOLOAD_LAUNCH_SOURCE_PATH') or nil
+local __mue_launch_source_url = __mue_autoexec_launch and rawget(sharedEnv, '__UE_AUTOLOAD_LAUNCH_SOURCE_URL') or nil
+local __mue_silent_env_value = rawget(sharedEnv, '__UE_SILENT_LOAD')
+local __mue_silent_preference = __mue_silent_env_value == true
+if __mue_silent_env_value == nil and type(isfile) == 'function' and type(readfile) == 'function' then
+    local markerOk, markerValue = pcall(function()
+        if not isfile(__mue_silent_marker) then return false end
+        return readfile(__mue_silent_marker) == '1'
+    end)
+    if markerOk then __mue_silent_preference = markerValue == true end
+end
+-- The selected autoload config is authoritative when it contains the Silent Load toggle.
+-- Read it before UI creation so notifications and the first frame respect the saved setting.
+if type(isfile) == 'function' and type(readfile) == 'function' then
+    pcall(function()
+        local folder = 'modified unnamed'
+        for _, candidate in ipairs({'unnamed', 'Unnamed', 'UNNAMED'}) do
+            if type(isfolder) == 'function' and isfolder(candidate) then folder = candidate; break end
         end
-    end
-    if type(readfile) == 'function' and fileExists ~= false then
-        local ok, contents = pcall(readfile, path)
-        if ok and type(contents) == 'string' then
-            return contents:gsub('%s+', '') ~= '0'
+        local autoloadPath = folder .. '/settings/autoload.txt'
+        if not isfile(autoloadPath) then return end
+        local selected = tostring(readfile(autoloadPath)):gsub('^%s+', ''):gsub('%s+$', ''):gsub('%.json$', '')
+        if selected == '' or selected:find('/', 1, true) or selected:find('\\', 1, true) or selected:find('..', 1, true) then return end
+        local configPath = folder .. '/settings/' .. selected .. '.json'
+        if not isfile(configPath) then return end
+        local decoded = game:GetService('HttpService'):JSONDecode(readfile(configPath))
+        if type(decoded) ~= 'table' or type(decoded.objects) ~= 'table' then return end
+        for _, object in ipairs(decoded.objects) do
+            if type(object) == 'table' and object.type == 'Toggle' and object.idx == 'auto_load_silent'
+                and type(object.value) == 'boolean' then
+                __mue_silent_preference = object.value
+                break
+            end
         end
-    end
-    if fileExists == true then return true end
-    return not hasIsfile and allowWhenIsfileUnavailable == true
+    end)
 end
-
-local function __mue_apply_silent(enabled)
-    enabled = enabled == true
-    pcall(function() getfenv().SILENT = enabled end)
-    pcall(function() sharedEnv.SILENT = enabled end)
-    pcall(function() _G.SILENT = enabled end)
-end
-
--- Must be set before the UE UI and SaveManager initialise.
-__mue_apply_silent(__mue_marker_enabled('LOAD_SILENTLY', false))
-
-local function __mue_get_queue_function()
-    local queue = rawget(sharedEnv, 'queue_on_teleport')
-        or rawget(sharedEnv, 'queueonteleport')
-        or rawget(_G, 'queue_on_teleport')
-        or rawget(_G, 'queueonteleport')
-    if type(queue) ~= 'function' then
-        local synApi = rawget(sharedEnv, 'syn') or rawget(_G, 'syn')
-        local fluxusApi = rawget(sharedEnv, 'fluxus') or rawget(_G, 'fluxus')
-        if type(synApi) == 'table' then queue = synApi.queue_on_teleport end
-        if type(queue) ~= 'function' and type(fluxusApi) == 'table' then
-            queue = fluxusApi.queue_on_teleport
-        end
-    end
-    return type(queue) == 'function' and queue or nil
-end
-
-local function __mue_build_bootstrap_source()
-    return string.format([==[
-local function markerEnabled(path, allowWhenIsfileUnavailable)
-    local hasIsfile = type(isfile) == 'function'
-    local exists
-    if hasIsfile then
-        local ok, value = pcall(isfile, path)
-        if ok then
-            exists = value == true
-            if not exists then return false end
-        end
-    end
-    if type(readfile) == 'function' and exists ~= false then
-        local ok, value = pcall(readfile, path)
-        if ok and type(value) == 'string' then
-            return value:gsub('%%s+', '') ~= '0'
-        end
-    end
-    if exists == true then return true end
-    return not hasIsfile and allowWhenIsfileUnavailable == true
-end
-
-if game.GameId ~= 6035872082 then return end
-if not markerEnabled('LOAD_PERSISTENT', true) then return end
-if markerEnabled('LOAD_SILENTLY', false) then
-    SILENT = true
-    local env = (type(getgenv) == 'function' and getgenv()) or _G
-    if type(env) == 'table' then env.SILENT = true end
-end
-
-local deadline = os.clock() + 120
-while not game:IsLoaded() and os.clock() < deadline do task.wait(0.25) end
-if not game:IsLoaded() then warn('[Unnamed Enhancements AutoLoad] game load timed out'); return end
-local Players = game:GetService('Players')
-local player = Players.LocalPlayer
-while not player and os.clock() < deadline do task.wait(0.25); player = Players.LocalPlayer end
-if not player then warn('[Unnamed Enhancements AutoLoad] LocalPlayer unavailable'); return end
-while not player:FindFirstChild('PlayerScripts') and os.clock() < deadline do task.wait(0.25) end
-if not player:FindFirstChild('PlayerScripts') then warn('[Unnamed Enhancements AutoLoad] PlayerScripts unavailable'); return end
-
-local compiler = loadstring or load
-if type(compiler) ~= 'function' then warn('[Unnamed Enhancements AutoLoad] no compiler available'); return end
-local okRead, source = pcall(function()
-    return game:HttpGet(%q .. '?_=' .. tostring(os.time()))
-end)
-if not okRead or type(source) ~= 'string' or #source == 0 then
-    warn('[Unnamed Enhancements AutoLoad] current source could not be downloaded: ' .. tostring(source))
-    return
-end
-local okCompile, chunk, compileError = pcall(compiler, source)
-if not okCompile or type(chunk) ~= 'function' then
-    warn('[Unnamed Enhancements AutoLoad] compile failed: ' .. tostring(compileError or chunk))
-    return
-end
-if type(setfenv) == 'function' and type(getfenv) == 'function' then pcall(setfenv, chunk, getfenv()) end
-local okRun, runError = pcall(chunk)
-if not okRun then warn('[Unnamed Enhancements AutoLoad] execution failed: ' .. tostring(runError)) end
-]==], MUE_AUTOLOAD_URL)
-end
-
-local __mue_teleport_queued = false
-local function __mue_queue_teleport_loader()
-    if not __mue_marker_enabled('LOAD_PERSISTENT', false) then return false end
-    local queue = __mue_get_queue_function()
-    if not queue then return false end
-    local ok = pcall(queue, __mue_build_bootstrap_source())
-    return ok
-end
-
-local function __mue_register_teleport_once()
-    if not __mue_marker_enabled('LOAD_PERSISTENT', false) then return false end
-    if __mue_teleport_queued then return true end
-    __mue_teleport_queued = __mue_queue_teleport_loader()
-    return __mue_teleport_queued
-end
-
-sharedEnv.__MUE_QUEUE_TELEPORT_LOADER = __mue_register_teleport_once
-if __mue_marker_enabled('LOAD_PERSISTENT', false) then
-    __mue_register_teleport_once()
-end
-
+local __mue_silent_startup = __mue_autoexec_launch and __mue_silent_preference
+SILENT = __mue_silent_startup
+rawset(sharedEnv, 'SILENT', __mue_silent_startup)
 local previous = rawget(sharedEnv, '繧ｨ繧､繝励繝ｫ繝輔?繝ｫ縺翫縺ｧ縺ｨ縺?縺悶縺ｾ縺')
 
 if type(previous) == 'table' and (previous.status == 'starting' or previous.status == 'entry_returned') then
@@ -173,6 +226,7 @@ if rawget(sharedEnv, 'UE_LOADED') == true and type(previous) == 'table' and prev
 end
 
 local control = {
+    build = 'v7-autoload-config-silent',
     status = 'starting',
     started = os.clock(),
     error = nil,
@@ -181,6 +235,7 @@ local control = {
     stopAt = nil,
 }
 
+rawset(sharedEnv, '__UE_SCRIPT_BUILD', control.build)
 sharedEnv['繧ｨ繧､繝励繝ｫ繝輔?繝ｫ縺翫縺ｧ縺ｨ縺?縺悶縺ｾ縺'] = control
 
 local previousLoaded = rawget(sharedEnv, 'UE_LOADED')
@@ -321,20 +376,8 @@ local function runApplication()
         return control
     end
 
-    if __mue_marker_enabled('LOAD_PERSISTENT', false) then
-        __mue_register_teleport_once()
-        if not __mue_teleport_queued then
-            task.defer(function()
-                for _ = 1, 10 do
-                    task.wait(0.5)
-                    if not __mue_marker_enabled('LOAD_PERSISTENT', false) then break end
-                    __mue_register_teleport_once()
-                    if __mue_teleport_queued then break end
-                end
-            end)
-        end
-    end
-    -- File-based autoload intentionally disabled. Teleport reload is handled by the loader.
+    -- AutoLoad is registered only after its UI toggle has been resolved.
+    -- It reloads this exact source file (or an explicitly supplied source URL).
     control.status = 'entry_returned'
     -- Keep the original VM result; skip costly post-start GUI scans.
     control.elapsed = os.clock() - control.started
@@ -1644,7 +1687,7 @@ end
 local function __mue_isfolder(path)
     path = __mue_normalize(path)
     local ok, result = __mue_native_call(isfolder, path)
-    if ok then return result == true end
+    if ok and result == true then return true end
     return __mue_memory_dirs[path] == true
 end
 local function __mue_makefolder(path)
@@ -1656,7 +1699,7 @@ end
 local function __mue_isfile(path)
     path = __mue_normalize(path)
     local ok, result = __mue_native_call(isfile, path)
-    if ok then return result == true end
+    if ok and result == true then return true end
     return __mue_memory_files[path] ~= nil
 end
 local function __mue_readfile(path)
@@ -1672,9 +1715,13 @@ local function __mue_writefile(path, value)
     if not (path:find('/settings/', 1, true) or path:find('/themes/', 1, true)) then
         return false
     end
-    local ok = __mue_native_call(writefile, path, tostring(value))
-    if not ok then __mue_memory_files[path] = tostring(value) end
-    return ok
+    local ok, result = __mue_native_call(writefile, path, tostring(value))
+    if not ok or result == false then
+        __mue_memory_files[path] = tostring(value)
+        return false
+    end
+    __mue_memory_files[path] = nil
+    return true
 end
 local function __mue_delfile(path)
     path = __mue_normalize(path)
@@ -1685,17 +1732,24 @@ end
 local function __mue_listfiles(path)
     path = __mue_normalize(path)
     local ok, result = __mue_native_call(listfiles, path)
-    if ok and type(result) == 'table' then return result end
-    local prefix, files = path .. '/', {}
+    local prefix, files, seen = path .. '/', {}, {}
+    if ok and type(result) == 'table' then
+        for _, name in ipairs(result) do
+            files[#files + 1] = name
+            seen[__mue_normalize(name)] = true
+        end
+    end
     for name in pairs(__mue_memory_files) do
-        if name:sub(1, #prefix) == prefix then files[#files + 1] = name end
+        if name:sub(1, #prefix) == prefix and not seen[name] then
+            files[#files + 1] = name
+        end
     end
     return files
 end
 local __mue_storage_root
 local function __mue_storage_folder()
     if __mue_storage_root then return __mue_storage_root end
-    for _, candidate in ipairs({'Unnamed', 'unnamed', 'UNNAMED'}) do
+    for _, candidate in ipairs({'unnamed', 'Unnamed', 'UNNAMED'}) do
         if __mue_isfolder(candidate) then
             __mue_storage_root = candidate
             return candidate
@@ -1719,53 +1773,30 @@ function Native.configuration(captures)
         local httpService = cloneReference(game:GetService('HttpService'))
         local isfolderFn, isfileFn, listfilesFn = __mue_isfolder, __mue_isfile, __mue_listfiles
 
-        local function getConfigRegistryTables(kind)
-            local registryName = (kind == 'Toggle' or kind == 'Toggles') and 'Toggles' or 'Options'
-            local fallbackRegistry = registryName == 'Toggles' and toggles or options
-            local registries, seen = {}, {}
-            local function addRegistry(candidate)
-                if type(candidate) == 'table' and not seen[candidate] then
-                    seen[candidate] = true
-                    registries[#registries + 1] = candidate
-                end
-            end
-            local activeEnv = getfenv()
-            local globalEnv = activeEnv
-            if type(getgenv) == 'function' then
-                local ok, candidate = pcall(getgenv)
-                if ok and type(candidate) == 'table' then globalEnv = candidate end
-            end
-            addRegistry(type(activeEnv) == 'table' and rawget(activeEnv, registryName) or nil)
-            addRegistry(type(globalEnv) == 'table' and rawget(globalEnv, registryName) or nil)
-            addRegistry(type(sharedEnv) == 'table' and rawget(sharedEnv, registryName) or nil)
-            addRegistry(fallbackRegistry)
-            return registries
-        end
-
-        local function findConfigControl(kind, index)
-            for _, registryTable in ipairs(getConfigRegistryTables(kind)) do
-                local control = registryTable[index]
-                if control ~= nil then return control end
-            end
-            return nil
-        end
-
-        local function isLateAddonConfigIndex(index)
-            if type(index) ~= 'string' then return false end
-            return index:sub(1, 3) == 'DE_'
-                or index:sub(1, 7) == 'Nebula_'
-                or index:sub(1, 14) == 'fake_position_'
-                or index:sub(1, 19) == 'ragebot_underground'
-                or index:sub(1, 12) == 'ragebot_god_'
-                or index:sub(1, 15) == 'ragebot_baiting'
-                or index == 'esp_self' or index:sub(1, 9) == 'esp_self_'
-                or index:sub(1, 13) == 'self_effects_'
-        end
-
         do
             configManager.Folder = __mue_storage_folder()
             configManager.Ignore = {}
-            configManager.PendingConfig = {}
+            local function resolveControl(kind, id)
+                local registryName = kind == 'Toggle' and 'Toggles' or 'Options'
+                local env = sharedEnv
+                if type(getgenv) == 'function' then
+                    local ok, value = pcall(getgenv)
+                    if ok and type(value) == 'table' then env = value end
+                end
+                local candidates = {}
+                local function addCandidate(candidate)
+                    if type(candidate) == 'table' then candidates[#candidates + 1] = candidate end
+                end
+                if type(env) == 'table' then addCandidate(rawget(env, registryName)) end
+                addCandidate(rawget(sharedEnv, registryName))
+                addCandidate(rawget(_G, registryName))
+                addCandidate(kind == 'Toggle' and toggles or options)
+                for _, registry in ipairs(candidates) do
+                    if registry[id] ~= nil then return registry[id] end
+                end
+                return nil
+            end
+
             configManager.Parser = {
                 Toggle = {
                     Save = function(optionId, option)
@@ -1776,8 +1807,12 @@ function Native.configuration(captures)
                         }
                     end,
                     Load = function(optionId2, savedValue)
-                        local control = findConfigControl('Toggle', optionId2)
-                        if control then control:SetValue(savedValue.value) end
+                        local target = resolveControl('Toggle', optionId2)
+                        if target and type(target.SetValue) == 'function' then
+                            target:SetValue(savedValue.value)
+                            return true
+                        end
+                        return false
                     end,
                 },
                 Slider = {
@@ -1789,8 +1824,12 @@ function Native.configuration(captures)
                         }
                     end,
                     Load = function(optionId4, savedValue2)
-                        local control = findConfigControl('Slider', optionId4)
-                        if control then control:SetValue(savedValue2.value) end
+                        local target = resolveControl('Option', optionId4)
+                        if target and type(target.SetValue) == 'function' then
+                            target:SetValue(savedValue2.value)
+                            return true
+                        end
+                        return false
                     end,
                 },
                 Dropdown = {
@@ -1803,8 +1842,12 @@ function Native.configuration(captures)
                         }
                     end,
                     Load = function(optionId6, savedValue3)
-                        local control = findConfigControl('Dropdown', optionId6)
-                        if control then control:SetValue(savedValue3.value) end
+                        local target = resolveControl('Option', optionId6)
+                        if target and type(target.SetValue) == 'function' then
+                            target:SetValue(savedValue3.value)
+                            return true
+                        end
+                        return false
                     end,
                 },
                 ColorPicker = {
@@ -1817,8 +1860,12 @@ function Native.configuration(captures)
                         }
                     end,
                     Load = function(optionId8, savedValue4)
-                        local control = findConfigControl('ColorPicker', optionId8)
-                        if control then control:SetValueRGB(Color3.fromHex(savedValue4.value), savedValue4.transparency) end
+                        local target = resolveControl('Option', optionId8)
+                        if target and type(target.SetValueRGB) == 'function' then
+                            target:SetValueRGB(Color3.fromHex(savedValue4.value), savedValue4.transparency)
+                            return true
+                        end
+                        return false
                     end,
                 },
                 KeyPicker = {
@@ -1831,10 +1878,12 @@ function Native.configuration(captures)
                         }
                     end,
                     Load = function(optionId10, savedValue5)
-                        local control = findConfigControl('KeyPicker', optionId10)
-                        if control then
-                            control:SetValue({ savedValue5.key, savedValue5.mode })
+                        local target = resolveControl('Option', optionId10)
+                        if target and type(target.SetValue) == 'function' then
+                            target:SetValue({ savedValue5.key, savedValue5.mode })
+                            return true
                         end
+                        return false
                     end,
                 },
                 Input = {
@@ -1846,8 +1895,12 @@ function Native.configuration(captures)
                         }
                     end,
                     Load = function(optionId12, savedValue6)
-                        local control = findConfigControl('Input', optionId12)
-                        if control and type(savedValue6.text) == 'string' then control:SetValue(savedValue6.text) end
+                        local target = resolveControl('Option', optionId12)
+                        if target and type(savedValue6.text) == 'string' and type(target.SetValue) == 'function' then
+                            target:SetValue(savedValue6.text)
+                            return true
+                        end
+                        return false
                     end,
                 },
             }
@@ -1870,9 +1923,7 @@ function Native.configuration(captures)
                 end
             end
             function configManager:CheckFolderTree()
-                if not isfolderFn(self.Folder) then
-                    configManager:BuildFolderTree()
-                end
+                configManager:BuildFolderTree()
             end
             function configManager:SetIgnoreIndexes(indexes)
                 for key, value in next, indexes do
@@ -1888,6 +1939,7 @@ function Native.configuration(captures)
                     self.Folder = __mue_storage_folder()
                 end
                 self:BuildFolderTree()
+                return self.Folder
             end
             function configManager:Save(configName, value049)
                 if not configName then
@@ -1899,32 +1951,26 @@ function Native.configuration(captures)
                 local configPath = self.Folder .. '/settings/' .. configName .. '.json'
                 local savedConfig = {objects = {}}
 
-                local seenToggleIndexes, seenOptionIndexes = {}, {}
-                for _, toggleRegistry in ipairs(getConfigRegistryTables('Toggle')) do
-                    for key2, value2 in next, toggleRegistry do
-                        __step(43)
-                        if seenToggleIndexes[key2] or self.Ignore[key2] or type(value2) ~= 'table' then
-                            continue
-                        end
-                        seenToggleIndexes[key2] = true
-                        local parser = self.Parser[value2.Type]
-                        if parser and type(parser.Save) == 'function' then
-                            table.insert(savedConfig.objects, parser.Save(key2, value2))
-                        end
+                for key2, value2 in next, toggles do
+                    __step(43)
+
+                    if self.Ignore[key2] then
+                        continue
                     end
+
+                    table.insert(savedConfig.objects, self.Parser[value2.Type].Save(key2, value2))
                 end
-                for _, optionRegistry in ipairs(getConfigRegistryTables('Options')) do
-                    for key3, value3 in next, optionRegistry do
-                        __step(44)
-                        if seenOptionIndexes[key3] or self.Ignore[key3] or type(value3) ~= 'table' then
-                            continue
-                        end
-                        seenOptionIndexes[key3] = true
-                        local parser = self.Parser[value3.Type]
-                        if parser and type(parser.Save) == 'function' then
-                            table.insert(savedConfig.objects, parser.Save(key3, value3))
-                        end
+                for key3, value3 in next, options do
+                    __step(44)
+
+                    if not self.Parser[value3.Type] then
+                        continue
                     end
+                    if self.Ignore[key3] then
+                        continue
+                    end
+
+                    table.insert(savedConfig.objects, self.Parser[value3.Type].Save(key3, value3))
                 end
 
                 local success, resultOrError = pcall(httpService.JSONEncode, httpService, savedConfig)
@@ -1938,96 +1984,90 @@ function Native.configuration(captures)
 
                 return true, resultOrError
             end
-            -- Values for add-on controls created after the base UI are queued.
-            -- Unknown / obsolete config indexes are ignored instead of blocking restore.
-            local function queueConfigValue(manager, saved)
-                if not isLateAddonConfigIndex(saved.idx) then return end
-                manager.PendingConfig = type(manager.PendingConfig) == 'table' and manager.PendingConfig or {}
-                for _, queued in ipairs(manager.PendingConfig) do
-                    if queued.type == saved.type and queued.idx == saved.idx then return end
-                end
-                manager.PendingConfig[#manager.PendingConfig + 1] = saved
-            end
-
+            -- Config data may be read before late-created controls exist. Apply what is
+            -- available now, queue the rest, and expose a single retry pass for add-ons.
+            configManager.PendingConfig = {}
             local function applyConfigObject(manager, saved)
                 if type(saved) ~= 'table' or type(saved.type) ~= 'string' or type(saved.idx) ~= 'string' then
                     return false
                 end
-                local parser = manager.Parser and manager.Parser[saved.type]
-                if not parser or type(parser.Load) ~= 'function' then return false end
-                if not findConfigControl(saved.type, saved.idx) then
-                    queueConfigValue(manager, saved)
+                local parser = manager.Parser[saved.type]
+                if not parser or type(parser.Load) ~= 'function' then
                     return false
                 end
-                local ok = pcall(parser.Load, saved.idx, saved)
-                if not ok then
-                    queueConfigValue(manager, saved)
-                    return false
-                end
-                return true
+                local ok, applied = pcall(parser.Load, saved.idx, saved)
+                if ok and applied == true then return true end
+                manager.PendingConfig = manager.PendingConfig or {}
+                manager.PendingConfig[#manager.PendingConfig + 1] = saved
+                return false
             end
 
-            function configManager:ApplyPendingConfig()
-                local pending = type(self.PendingConfig) == 'table' and self.PendingConfig or {}
-                local remaining, applied = {}, 0
-                for _, saved in ipairs(pending) do
-                    local parser = self.Parser and self.Parser[saved.type]
-                    if parser and type(parser.Load) == 'function'
-                        and findConfigControl(saved.type, saved.idx) then
-                        local ok = pcall(parser.Load, saved.idx, saved)
-                        if ok then
-                            applied += 1
-                        elseif isLateAddonConfigIndex(saved.idx) then
+            function configManager:ApplyPendingConfig(timeout)
+                local pending = self.PendingConfig
+                if type(pending) ~= 'table' or #pending == 0 then return 0, 0 end
+                if self._ApplyingPendingConfig then return 0, #pending end
+                self._ApplyingPendingConfig = true
+                local deadline = os.clock() + math.clamp(tonumber(timeout) or 12, 0, 30)
+                local appliedCount = 0
+                repeat
+                    local remaining = {}
+                    for _, saved in ipairs(pending) do
+                        if control.stopped then
                             remaining[#remaining + 1] = saved
+                        else
+                            local parser = self.Parser[saved.type]
+                            local ok, applied = pcall(function()
+                                return parser and parser.Load and parser.Load(saved.idx, saved)
+                            end)
+                            if ok and applied == true then
+                                appliedCount += 1
+                            else
+                                remaining[#remaining + 1] = saved
+                            end
                         end
-                    elseif isLateAddonConfigIndex(saved.idx) then
-                        remaining[#remaining + 1] = saved
                     end
-                end
-                self.PendingConfig = remaining
-                return #remaining, applied
+                    pending = remaining
+                    self.PendingConfig = pending
+                    if #pending == 0 or os.clock() >= deadline then break end
+                    task.wait(0.1)
+                until false
+                self._ApplyingPendingConfig = false
+                return appliedCount, #pending
             end
 
             function configManager:Load(configOrName)
-                if not configOrName then
+                if configOrName == nil or configOrName == '' then
                     return false, 'no config file is selected'
                 end
-                if type(configOrName) == 'string' then
-                    configOrName = configOrName:gsub('%.json$', '')
-                end
+                local decoded
                 if type(configOrName) == 'table' then
-                    for key4, value4 in next, configOrName.objects do
-                        __step(45)
-
-                        applyConfigObject(self, value4)
+                    decoded = configOrName
+                else
+                    local name = tostring(configOrName):gsub('^%s+', ''):gsub('%s+$', '')
+                    name = name:gsub('%.json$', '')
+                    if name == '' or name:find('/', 1, true) or name:find('\\', 1, true) or name:find('..', 1, true) then
+                        return false, 'invalid config name'
                     end
-
-                    self:ApplyPendingConfig()
-                    return true
+                    self:CheckFolderTree()
+                    local configPath = self.Folder .. '/settings/' .. name .. '.json'
+                    if not isfileFn(configPath) then return false, 'invalid file' end
+                    local readOk, raw = pcall(__mue_readfile, configPath)
+                    if not readOk or type(raw) ~= 'string' then return false, 'read error' end
+                    local decodeOk, value = pcall(httpService.JSONDecode, httpService, raw)
+                    if not decodeOk or type(value) ~= 'table' then return false, 'decode error' end
+                    decoded = value
                 end
-
-                configManager:CheckFolderTree()
-
-                local configPath2 = self.Folder .. '/settings/' .. configOrName .. '.json'
-
-                if not isfileFn(configPath2) then
-                    return false, 'invalid file'
+                if type(decoded.objects) ~= 'table' then return false, 'invalid config format' end
+                self.PendingConfig = {}
+                for _, saved in ipairs(decoded.objects) do
+                    __step(45)
+                    applyConfigObject(self, saved)
                 end
-
-                local success2, resultOrError2 = pcall(function()
-                    return httpService:JSONDecode(__mue_readfile(configPath2))
-                end)
-
-                if not success2 then
-                    return false, 'decode error'
+                if #self.PendingConfig > 0 then
+                    task.spawn(function()
+                        pcall(self.ApplyPendingConfig, self, 15)
+                    end)
                 end
-
-                for key5, value5 in next, resultOrError2.objects do
-                    __step(46)
-                    applyConfigObject(self, value5)
-                end
-
-                self:ApplyPendingConfig()
                 return true
             end
             function configManager:Delete(configName2)
@@ -2109,31 +2149,27 @@ function Native.configuration(captures)
                 self.Library = library
             end
             function configManager:LoadAutoloadConfig()
+                self.__MUE_AUTOLOAD_CONFIG_CALLED = true
                 self:CheckFolderTree()
                 local autoloadPath = self.Folder .. '/settings/autoload.txt'
-                if not isfileFn(autoloadPath) then
-                    return false, 'autoload config not selected'
+                if not isfileFn(autoloadPath) then return false, 'no autoload config selected' end
+                local readOk, selected = pcall(__mue_readfile, autoloadPath)
+                if not readOk or type(selected) ~= 'string' then return false, 'could not read autoload.txt' end
+                selected = selected:gsub('^%s+', ''):gsub('%s+$', ''):gsub('%.json$', '')
+                if selected == '' or selected:find('/', 1, true) or selected:find('\\', 1, true) or selected:find('..', 1, true) then
+                    return false, 'autoload.txt contains an invalid config name'
                 end
-                local readOk, configName = pcall(__mue_readfile, autoloadPath)
-                if not readOk or type(configName) ~= 'string' or configName:gsub('%s+', '') == '' then
-                    return false, 'autoload config name is missing or unreadable'
-                end
-                configName = configName:gsub('^%s+', ''):gsub('%s+$', '')
-                configName = configName:gsub('%.json$', '')
-                if configName == '' then
-                    return false, 'autoload config name is empty'
-                end
-                local loaded, loadError = self:Load(configName)
+                local loaded, loadError = self:Load(selected)
                 if not loaded then
                     if not SILENT and self.Library and type(self.Library.Notify) == 'function' then
-                        pcall(function() self.Library:Notify('Failed to load autoload config: ' .. tostring(loadError)) end)
+                        pcall(self.Library.Notify, self.Library, 'Failed to load autoload config: ' .. tostring(loadError))
                     end
                     return false, loadError
                 end
                 if not SILENT and self.Library and type(self.Library.Notify) == 'function' then
-                    pcall(function() self.Library:Notify(string.format('Auto loaded config %q', configName)) end)
+                    pcall(self.Library.Notify, self.Library, string.format('Auto loaded config %q', selected))
                 end
-                return true, configName
+                return true, selected
             end
         end
 
@@ -6948,33 +6984,15 @@ function Native.recovered68_t(captures)
     local capture08 = captures[8]
     local capture20 = captures[20]
 
-    -- Expose the same native effect constructor/event bus that this renderer
-    -- already uses for aura and particle effects. The Character-tab addon binds
-    -- to this bridge instead of approximating the built-in aura styles.
-    pcall(function()
-        local effectEnvironment = (type(getgenv) == 'function' and getgenv()) or _G
-        if type(capture13) == 'function' then
-            effectEnvironment.__UE_EffectsFactory = capture13
-        end
-        local effectEvents = type(capture17) == 'table' and capture17.events or nil
-        if type(effectEvents) == 'table' then
-            if not effectEvents.self_effects_changed then
-                effectEvents.self_effects_changed = Instance.new('BindableEvent')
-            end
-            effectEnvironment.__UE_EffectsEvents = { events = effectEvents }
-        end
-        if type(capture17) == 'table' then
-            effectEnvironment.__UE_EffectsState = capture17
-            local effectAssets = capture17.assets
-                and capture17.assets.main
-                and capture17.assets.main.effects
-            if effectAssets then
-                effectEnvironment.__UE_EffectsAssets = effectAssets
-            end
-        end
-    end)
-
     return function()
+        -- Share the exact factory/events already used by the native ESP effects.
+        -- The add-on reuses this factory for self aura; it does not synthesize emitters.
+        pcall(function()
+            local ge = (type(getgenv) == 'function' and getgenv()) or getfenv()
+            ge.__UE_EffectsFactory = capture13
+            ge.__UE_EffectsEvents = { events = capture17.events }
+        end)
+
         local value20, value21 = Toggles.esp_name.Value, Toggles.esp_distance.Value
         local value22 = Toggles.esp_weapon.Value
         local value23, value24 = Toggles.esp_box.Value, Toggles.esp_fill.Value
@@ -94188,7 +94206,7 @@ function Backend.loadProgramData()
         [3248] = 15052,
         [3249] = 394,
         [3250] = 12553,
-        [3251] = 'if game.GameId ~= 6035872082 then return end\nscript_key = %q\nlocal ok, source = pcall(function() return game:HttpGet("https://yokaiv6.com/l/ue_modded/54e1b6c8a9b8a3064e38de11e140102b348a558c28fc86da") end)\nif ok and type(source) == "string" then\n    local fn = loadstring(source)\n    if fn then fn() end\nend\n',
+        [3251] = '-- Legacy remote auto-load disabled; canonical exact-source launcher is installed after controls initialize.\n',
         [3252] = -19023,
         [3253] = 'get_server',
         [3254] = 'GetObjects',
@@ -494406,36 +494424,12 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                 mueTabRegistry = type(mueLibrary) == 'table' and rawget(mueLibrary, 'Tabs') or nil
             end
             mueTabRegistry = type(mueTabRegistry) == 'table' and mueTabRegistry or {}
-            local function resolveMueTab(registryTable, aliases)
-                for _, alias in ipairs(aliases) do
-                    local direct = registryTable[alias]
-                    if direct then return direct end
-                end
-                local aliasSet = {}
-                for _, alias in ipairs(aliases) do aliasSet[string.lower(alias)] = true end
-                for key, tab in pairs(registryTable) do
-                    if type(key) == 'string' and aliasSet[string.lower(key)] and tab then
-                        return tab
-                    end
-                end
-                if aliasSet.esp or aliasSet.visuals then
-                    for key, tab in pairs(registryTable) do
-                        if type(key) == 'string' and tab then
-                            local lowered = string.lower(key)
-                            if lowered:find('esp', 1, true) or lowered:find('visual', 1, true) then
-                                return tab
-                            end
-                        end
-                    end
-                end
-                return nil
-            end
             local deTabs = {
-                main = resolveMueTab(mueTabRegistry, {'main', 'combat', 'ragebot'}),
-                character = resolveMueTab(mueTabRegistry, {'character'}),
-                settings = resolveMueTab(mueTabRegistry, {'settings'}),
-                esp = resolveMueTab(mueTabRegistry, {'esp', 'visuals'}),
-                visuals = resolveMueTab(mueTabRegistry, {'visuals', 'esp'}),
+                main = mueTabRegistry.main or mueTabRegistry.combat or mueTabRegistry.ragebot or mueTabRegistry.Main,
+                character = mueTabRegistry.character or mueTabRegistry.Character,
+                settings = mueTabRegistry.settings or mueTabRegistry.Settings,
+                esp = mueTabRegistry.esp or mueTabRegistry.visuals or mueTabRegistry.ESP,
+                visuals = mueTabRegistry.visuals or mueTabRegistry.esp,
             }
             -- Reset readiness synchronously, before task.spawn can race the autoload tail.
             local addonStartupEnv = getfenv()
@@ -497633,655 +497627,182 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                     end)
 
                     ----------------------------------------------------------
-                    -- ESP TAB: Yourself (inside the Options tabbox)
-                    ----------------------------------------------------------
-                    local selfEspSetupOk, selfEspSetupError = pcall(function()
-                        local function resolveLiveEspTab()
-                            local candidates, seen = {}, {}
-                            local function addCandidate(value)
-                                if type(value) == 'table' and not seen[value] then
-                                    seen[value] = true
-                                    candidates[#candidates + 1] = value
-                                end
-                            end
-                            addCandidate(rawget(env, '__MUE_TABS'))
-                            addCandidate(rawget(genv, '__MUE_TABS'))
-                            addCandidate(rawget(sharedEnv, '__MUE_TABS'))
-                            local activeLibrary = rawget(env, 'Library')
-                                or rawget(genv, 'Library')
-                                or rawget(sharedEnv, 'Library')
-                                or library
-                            if type(activeLibrary) == 'table' then
-                                addCandidate(rawget(activeLibrary, 'Tabs'))
-                            end
-                            for _, candidate in ipairs(candidates) do
-                                local tab = resolveMueTab(candidate, {'esp', 'visuals'})
-                                if tab then return tab end
-                            end
-                            return nil
-                        end
-
-                        local espTab = deTabs.esp or deTabs.visuals or resolveLiveEspTab()
-                        local espDeadline = os.clock() + 8
-                        while not espTab and os.clock() < espDeadline do
-                            task.wait(0.1)
-                            espTab = resolveLiveEspTab()
-                        end
-                        if not espTab then error('ESP / Visuals tab was not registered') end
-                        deTabs.esp = espTab
-                        local espTabbox = espTab:AddLeftTabbox()
-                        if not espTabbox or type(espTabbox.AddTab) ~= 'function' then
-                            error('ESP Options tabbox could not be created')
-                        end
-                        local espOptionsTab = espTabbox:AddTab('options')
-                        if not espOptionsTab then error('ESP Options tab could not be created') end
-
-                        local selfToggle = espOptionsTab:AddToggle('esp_self', {
-                            Text = 'yourself', Default = false,
-                            Tooltip = 'Shows YOU while a void-related mode is active.',
-                        })
-                        local selfOptionsDep = espOptionsTab:AddDependencyBox()
-                        local avatarToggle = selfOptionsDep:AddToggle('esp_self_avatar_view', {
-                            Text = 'Avatar View', Default = false,
-                            Tooltip = 'Shows a translucent local avatar preview at the active background position.',
-                        })
-                        local syncToggle = selfOptionsDep:AddToggle('esp_self_sync_ui_color', {
-                            Text = 'Sync UI Color', Default = false,
-                            Tooltip = 'Follows the current UI accent, including UI Wave. Off uses rainbow.',
-                        })
-                        local textTransparency = selfOptionsDep:AddSlider('esp_self_text_transparency', {
-                            Text = 'Yourself Transparency', Default = 0, Min = 0, Max = 100, Rounding = 0, Suffix = '%',
-                        })
-                        local textSize = selfOptionsDep:AddSlider('esp_self_text_size', {
-                            Text = 'Yourself Size', Default = 64, Min = 16, Max = 100, Rounding = 0,
-                        })
-                        selfOptionsDep:SetupDependencies({ { selfToggle, true } })
-
-                        local avatarOptionsDep = espOptionsTab:AddDependencyBox()
-                        local avatarTransparency = avatarOptionsDep:AddSlider('esp_self_avatar_transparency', {
-                            Text = 'Avatar Transparency', Default = 55, Min = 0, Max = 100, Rounding = 0, Suffix = '%',
-                        })
-                        local avatarSize = avatarOptionsDep:AddSlider('esp_self_avatar_size', {
-                            Text = 'Avatar Size', Default = 100, Min = 50, Max = 200, Rounding = 0, Suffix = '%',
-                        })
-                        avatarOptionsDep:SetupDependencies({ { selfToggle, true }, { avatarToggle, true } })
-
-                        local billboard, anchor
-                        local avatarClone, avatarHighlight
-                        local sourceCharacter, sourceParts, cloneParts
-                        local cloneScale, lastAvatarTransparency
-                        local updateConnection
-                        local lastUpdate = 0
-
-                        local function currentToggleSources()
-                            local sources, seen = {}, {}
-                            local function add(source)
-                                if type(source) == 'table' and not seen[source] then
-                                    seen[source] = true
-                                    sources[#sources + 1] = source
-                                end
-                            end
-                            add(registry('Toggles'))
-                            add(rawget(genv, 'Toggles'))
-                            add(rawget(env, 'Toggles'))
-                            add(rawget(sharedEnv, 'Toggles'))
-                            return sources
-                        end
-
-                        local function voidModeInfo()
-                            local ids = {
-                                'ragebot_god_mode', 'ragebot_underground',
-                                'ragebot_baiting', 'ragebot_bait',
-                                'ragebot_void_spam', 'fake_position_enabled',
-                            }
-                            for _, toggles in ipairs(currentToggleSources()) do
-                                for _, id in ipairs(ids) do
-                                    local control = toggles[id]
-                                    if type(control) == 'table' and control.Value == true then
-                                        return true, nil
-                                    end
-                                end
-                            end
-                            local bridge = rawget(genv, '__UE_RAGEBOT_BACKGROUND_BRIDGE')
-                                or rawget(env, '__UE_RAGEBOT_BACKGROUND_BRIDGE')
-                                or rawget(sharedEnv, '__UE_RAGEBOT_BACKGROUND_BRIDGE')
-                            if type(bridge) == 'table' and type(bridge.get_background) == 'function' then
-                                local okBackground, backgroundCFrame = pcall(bridge.get_background)
-                                if okBackground and typeof(backgroundCFrame) == 'CFrame' then
-                                    return true, backgroundCFrame
-                                end
-                            end
-                            return false, nil
-                        end
-
-                        local function displayColor()
-                            if syncToggle.Value == true then
-                                local activeLibrary = rawget(genv, 'Library') or rawget(env, 'Library') or library
-                                local accent = type(activeLibrary) == 'table' and activeLibrary.AccentColor or nil
-                                if typeof(accent) == 'Color3' then return accent end
-                            end
-                            return Color3.fromHSV((os.clock() * 0.35) % 1, 0.95, 1)
-                        end
-
-                        local function destroyAvatar()
-                            if avatarHighlight then pcall(function() avatarHighlight:Destroy() end) end
-                            avatarHighlight = nil
-                            if avatarClone then pcall(function() avatarClone:Destroy() end) end
-                            avatarClone, sourceCharacter, sourceParts, cloneParts = nil, nil, nil, nil
-                            cloneScale, lastAvatarTransparency = nil, nil
-                        end
-
-                        local function cleanupVisuals()
-                            if billboard then pcall(function() billboard:Destroy() end) end
-                            billboard = nil
-                            if anchor then pcall(function() anchor:Destroy() end) end
-                            anchor = nil
-                            destroyAvatar()
-                        end
-
-                        local function createAvatar(character, targetCFrame)
-                            destroyAvatar()
-                            if not character or not character.Parent then return false end
-                            local oldArchivable = character.Archivable
-                            local clone
-                            local okClone = pcall(function()
-                                character.Archivable = true
-                                clone = character:Clone()
-                            end)
-                            pcall(function() character.Archivable = oldArchivable end)
-                            if not okClone or not clone then return false end
-
-                            for _, descendant in ipairs(clone:GetDescendants()) do
-                                if descendant:IsA('Script') or descendant:IsA('LocalScript') or descendant:IsA('ModuleScript') then
-                                    pcall(function() descendant:Destroy() end)
-                                elseif descendant:IsA('BasePart') then
-                                    descendant.Anchored = true
-                                    descendant.CanCollide = false
-                                    descendant.CanTouch = false
-                                    descendant.CanQuery = false
-                                    descendant.CastShadow = false
-                                    descendant.Massless = true
-                                end
-                            end
-
-                            local sourceRoot = character:FindFirstChild('HumanoidRootPart')
-                            local cloneRoot = clone:FindFirstChild('HumanoidRootPart')
-                            if not sourceRoot or not cloneRoot then
-                                pcall(function() clone:Destroy() end)
-                                return false
-                            end
-
-                            sourceParts, cloneParts = {}, {}
-                            for _, descendant in ipairs(character:GetDescendants()) do
-                                if descendant:IsA('BasePart') then sourceParts[#sourceParts + 1] = descendant end
-                            end
-                            for _, descendant in ipairs(clone:GetDescendants()) do
-                                if descendant:IsA('BasePart') then cloneParts[#cloneParts + 1] = descendant end
-                            end
-                            if #sourceParts ~= #cloneParts then
-                                pcall(function() clone:Destroy() end)
-                                sourceParts, cloneParts = nil, nil
-                                return false
-                            end
-
-                            clone.Name = 'MUE_LocalAvatarView'
-                            clone.Parent = workspace
-                            avatarClone, sourceCharacter = clone, character
-                            cloneScale, lastAvatarTransparency = nil, nil
-
-                            avatarHighlight = Instance.new('Highlight')
-                            avatarHighlight.Name = 'MUE_LocalAvatarOutline'
-                            avatarHighlight.Adornee = clone
-                            avatarHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                            avatarHighlight.FillTransparency = 1
-                            avatarHighlight.OutlineTransparency = 0.18
-                            avatarHighlight.Parent = clone
-                            pcall(function() clone:PivotTo(targetCFrame) end)
-                            return true
-                        end
-
-                        local function updateAvatar(targetCFrame, character, color)
-                            if avatarToggle.Value ~= true or not targetCFrame or not character or not character.Parent then
-                                destroyAvatar()
-                                return
-                            end
-                            if not avatarClone or not avatarClone.Parent or sourceCharacter ~= character then
-                                if not createAvatar(character, targetCFrame) then return end
-                            end
-                            local sourceRoot = character:FindFirstChild('HumanoidRootPart')
-                            if not sourceRoot then destroyAvatar(); return end
-
-                            local scale = math.clamp((tonumber(avatarSize.Value) or 100) / 100, 0.5, 2)
-                            if cloneScale ~= scale then
-                                pcall(function() avatarClone:ScaleTo(scale) end)
-                                cloneScale = scale
-                            end
-                            local transparency = math.clamp((tonumber(avatarTransparency.Value) or 55) / 100, 0, 1)
-                            if lastAvatarTransparency ~= transparency then
-                                for _, part in ipairs(cloneParts or {}) do
-                                    if part and part.Parent then part.Transparency = transparency end
-                                end
-                                for _, descendant in ipairs(avatarClone:GetDescendants()) do
-                                    if descendant:IsA('Decal') or descendant:IsA('Texture') then
-                                        descendant.Transparency = transparency
-                                    end
-                                end
-                                lastAvatarTransparency = transparency
-                            end
-                            if avatarHighlight then
-                                avatarHighlight.OutlineColor = color
-                                avatarHighlight.FillColor = color
-                                avatarHighlight.OutlineTransparency = math.clamp(transparency * 0.65, 0.05, 0.85)
-                                avatarHighlight.FillTransparency = 1
-                            end
-
-                            local count = math.min(#sourceParts, #cloneParts)
-                            for index = 1, count do
-                                local sourcePart, clonePart = sourceParts[index], cloneParts[index]
-                                if sourcePart and sourcePart.Parent and clonePart and clonePart.Parent then
-                                    local relative = sourceRoot.CFrame:ToObjectSpace(sourcePart.CFrame)
-                                    clonePart.CFrame = targetCFrame * CFrame.new(relative.Position * scale) * relative.Rotation
-                                end
-                            end
-                        end
-
-                        local function updateSelfEsp()
-                            if selfToggle.Value ~= true then cleanupVisuals(); return end
-                            local character = localPlayer and localPlayer.Character
-                            local root = character and character:FindFirstChild('HumanoidRootPart')
-                            local inVoidMode, backgroundCFrame = voidModeInfo()
-                            if not root or not inVoidMode then cleanupVisuals(); return end
-
-                            if not billboard or not billboard.Parent then
-                                billboard = Instance.new('BillboardGui')
-                                billboard.Name = 'MUE_SelfESP'
-                                billboard.Size = UDim2.fromOffset(360, 120)
-                                billboard.StudsOffset = Vector3.new(0, 4, 0)
-                                billboard.AlwaysOnTop = true
-                                billboard.LightInfluence = 0
-                                local label = Instance.new('TextLabel')
-                                label.Name = 'YouLabel'
-                                label.BackgroundTransparency = 1
-                                label.Size = UDim2.fromScale(1, 1)
-                                label.Font = Enum.Font.Fantasy
-                                label.Text = 'YOU'
-                                label.TextXAlignment = Enum.TextXAlignment.Center
-                                label.TextYAlignment = Enum.TextYAlignment.Center
-                                label.TextStrokeColor3 = Color3.fromRGB(8, 12, 20)
-                                label.Parent = billboard
-                                billboard.Parent = localPlayer:FindFirstChildOfClass('PlayerGui') or workspace
-                            end
-
-                            if not anchor or not anchor.Parent then
-                                anchor = Instance.new('Part')
-                                anchor.Name = 'MUE_SelfESPAnchor'
-                                anchor.Size = Vector3.new(0.2, 0.2, 0.2)
-                                anchor.Transparency = 1
-                                anchor.Anchored = true
-                                anchor.CanCollide = false
-                                anchor.CanQuery = false
-                                anchor.CanTouch = false
-                                anchor.Parent = workspace
-                            end
-
-                            local targetCFrame = typeof(backgroundCFrame) == 'CFrame'
-                                and backgroundCFrame or root.CFrame
-                            anchor.CFrame = targetCFrame + Vector3.new(0, 1, 0)
-                            billboard.Adornee = anchor
-                            billboard.Enabled = true
-
-                            local color = displayColor()
-                            local label = billboard:FindFirstChild('YouLabel')
-                            if label then
-                                label.TextColor3 = color
-                                label.TextSize = math.clamp(tonumber(textSize.Value) or 64, 16, 100)
-                                local alpha = math.clamp((tonumber(textTransparency.Value) or 0) / 100, 0, 1)
-                                label.TextTransparency = alpha
-                                label.TextStrokeTransparency = math.clamp(0.1 + alpha * 0.85, 0.1, 1)
-                            end
-                            updateAvatar(targetCFrame, character, color)
-                        end
-
-                        local function setSelfEspEnabled(enabled)
-                            if enabled then
-                                if not updateConnection then
-                                    updateConnection = runService.Heartbeat:Connect(function()
-                                        local now = os.clock()
-                                        if now - lastUpdate < 0.04 then return end
-                                        lastUpdate = now
-                                        pcall(updateSelfEsp)
-                                    end)
-                                end
-                                pcall(updateSelfEsp)
-                            else
-                                if updateConnection then updateConnection:Disconnect(); updateConnection = nil end
-                                cleanupVisuals()
-                            end
-                        end
-
-                        selfToggle:OnChanged(setSelfEspEnabled)
-                        avatarToggle:OnChanged(function(value)
-                            if value then pcall(updateSelfEsp) else destroyAvatar() end
-                        end)
-                        syncToggle:OnChanged(function() pcall(updateSelfEsp) end)
-                        textTransparency:OnChanged(function() pcall(updateSelfEsp) end)
-                        textSize:OnChanged(function() pcall(updateSelfEsp) end)
-                        avatarTransparency:OnChanged(function() pcall(updateSelfEsp) end)
-                        avatarSize:OnChanged(function() pcall(updateSelfEsp) end)
-
-                        onCleanup(function()
-                            pcall(setSelfEspEnabled, false)
-                        end)
-                        if selfToggle.Value == true then setSelfEspEnabled(true) end
-                    end)
-                    if not selfEspSetupOk then
-                        warn('[Unnamed Enhancements Self ESP] ' .. tostring(selfEspSetupError))
-                    end
-
-
-                    ----------------------------------------------------------
-                    -- CHARACTER TAB: Aura Effects (native UE effects engine)
+                    -- CHARACTER TAB: Aura Effects (native UE aura engine)
                     ----------------------------------------------------------
                     local auraSetupOk, auraSetupError = pcall(function()
                         local characterTab = deTabs.character
-                        if not characterTab then error('Character tab unavailable') end
-
-                        local fallbackAuraValues = {
-                            'zen', 'wire', 'mist', 'moon', 'void', 'wind', 'whirl',
-                            'quake', 'angel', 'flame', 'sphere', 'aurora', 'bubble',
-                            'spiral', 'ribbon', 'genesis', 'tornado', 'twilight',
-                            'blackhole', 'celestial', 'starlight',
-                        }
-                        local nativeOptions = registry('Options')
-                        local nativeToggles = registry('Toggles')
-                        local auraDropdown = nativeOptions.esp_effects_aura_value
-                        local auraToggle = nativeToggles.esp_effects_aura
+                        local auraDropdown, auraToggle
+                        local auraDeadline = os.clock() + 60
+                        repeat
+                            local liveOptions = registry('Options')
+                            local liveToggles = registry('Toggles')
+                            auraDropdown = liveOptions.esp_effects_aura_value
+                            auraToggle = liveToggles.esp_effects_aura
+                            if auraDropdown and auraToggle
+                                and type(auraDropdown.Values) == 'table'
+                                and #auraDropdown.Values > 0 then
+                                Options, Toggles = liveOptions, liveToggles
+                                break
+                            end
+                            task.wait(0.1)
+                        until os.clock() >= auraDeadline
+                        if not auraDropdown or not auraToggle then
+                            error('native aura controls were not registered before timeout')
+                        end
+                        if type(auraDropdown.Values) ~= 'table' or #auraDropdown.Values == 0 then
+                            error('native aura styles were not populated before timeout')
+                        end
                         local values = {}
-                        if auraDropdown and type(auraDropdown.Values) == 'table' then
-                            for _, value in ipairs(auraDropdown.Values) do
-                                if type(value) == 'string' and not table.find(values, value) then
-                                    values[#values + 1] = value
-                                end
+                        for _, v in ipairs(auraDropdown.Values or {}) do
+                            if type(v) == 'string' then values[#values + 1] = v end
+                        end
+                        if #values == 0 then error('native aura values unavailable') end
+                        local multi = auraDropdown.Multi == true
+                        local factory = rawget(genv, '__UE_EffectsFactory')
+                        local function sel(ctrl)
+                            local out, v = {}, ctrl.Value
+                            if type(v) == 'table' then
+                                for n, e in pairs(v) do if e == true and table.find(values, n) then out[n] = true end end
+                            elseif type(v) == 'string' and table.find(values, v) then out[v] = true end
+                            if next(out) == nil then out[values[1]] = true end
+                            return out
+                        end
+                        local function setNative(map)
+                            if multi then auraDropdown:SetValue(map)
+                            else
+                                local one
+                                for _, n in ipairs(values) do if map[n] then one = n break end end
+                                auraDropdown:SetValue(one or values[1])
                             end
                         end
-                        if #values == 0 then values = table.clone(fallbackAuraValues) end
-                        if auraDropdown and (#(auraDropdown.Values or {}) == 0) then
-                            pcall(function() auraDropdown.Values = table.clone(values) end)
+                        local function fireChanged()
+                            -- UE creates its effect event table after these addon controls.
+                            local events = rawget(genv, '__UE_EffectsEvents')
+                            local sig = type(events) == 'table' and type(events.events) == 'table' and events.events.self_effects_changed
+                            if sig and sig.Fire then pcall(function() sig:Fire() end) end
                         end
-
-                        local multi = auraDropdown and auraDropdown.Multi == true or false
-                        local firstSelection = multi and { [values[1]] = true } or values[1]
-                        local originalEnabled = auraToggle and auraToggle.Value == true or false
-                        local originalSelection = auraDropdown and auraDropdown.Value or firstSelection
+                        local origEnabled = auraToggle.Value == true
+                        local origSel = sel(auraDropdown)
 
                         local box = characterTab:AddLeftGroupbox('Aura Effects')
-                        local selfToggle = addToggle(box, 'self_effects_aura', {
-                            Text = 'Self Aura', Default = false,
-                            Tooltip = 'Uses the native UE self-effects assets and aura styles.',
-                        })
+                        local defaultVal = multi and { [values[1]] = true } or values[1]
+                        local selfT = addToggle(box, 'DE_SelfAura', { Text = 'Self Aura', Default = false, Tooltip = 'UE built-in aura effects on your character.' })
                         local selfDep = box:AddDependencyBox()
-                        local selfStyle = addDropdown(selfDep, 'self_effects_aura_value', {
-                            Text = 'Self Aura Style', Values = table.clone(values),
-                            Default = multi and table.clone(firstSelection) or firstSelection, Multi = multi,
-                        })
-                        selfDep:SetupDependencies({ { selfToggle, true } })
-
+                        local selfStyle = addDropdown(selfDep, 'DE_SelfAuraStyle', { Text = 'Self Aura Style', Values = table.clone(values), Default = defaultVal, Multi = multi })
+                        selfDep:SetupDependencies({ { selfT, true } })
                         if type(box.AddDivider) == 'function' then pcall(box.AddDivider, box) end
-                        local enemyToggle = addToggle(box, 'DE_EnemyAura', {
-                            Text = 'Enemy Aura', Default = originalEnabled,
-                            Tooltip = 'Uses the native ESP aura renderer and its team filtering.',
-                        })
+                        local enemyT = addToggle(box, 'DE_EnemyAura', { Text = 'Enemy Aura', Default = origEnabled, Tooltip = 'Uses UE ESP aura with its enemy/team filtering.' })
                         local enemyDep = box:AddDependencyBox()
-                        local enemyStyle = addDropdown(enemyDep, 'DE_EnemyAuraStyle', {
-                            Text = 'Enemy Aura Style', Values = table.clone(values),
-                            Default = multi and table.clone(firstSelection) or firstSelection, Multi = multi,
-                        })
-                        enemyDep:SetupDependencies({ { enemyToggle, true } })
-
-                        local originalColors = {}
-                        for index = 1, 3 do
-                            local option = nativeOptions['esp_effects_aura_color' .. index]
-                            local color = option and option.Value
-                            originalColors[index] = typeof(color) == 'Color3'
-                                and color or Color3.fromRGB(166, 212, 255)
-                        end
-
+                        local enemyStyle = addDropdown(enemyDep, 'DE_EnemyAuraStyle', { Text = 'Enemy Aura Style', Values = table.clone(values), Default = defaultVal, Multi = multi })
+                        enemyDep:SetupDependencies({ { enemyT, true } })
                         if type(box.AddDivider) == 'function' then pcall(box.AddDivider, box) end
-                        local rainbowToggle = addToggle(box, 'DE_AuraRainbow', {
-                            Text = 'Rainbow Aura', Default = false,
-                            Tooltip = 'Cycles the native aura colours through the rainbow.',
-                        })
-                        local rainbowDep = box:AddDependencyBox()
-                        local rainbowSpeed = addSlider(rainbowDep, 'DE_AuraRainbowSpeed', {
-                            Text = 'Rainbow Speed', Default = 30, Min = 1, Max = 100, Suffix = '%',
-                        })
-                        rainbowDep:SetupDependencies({ { rainbowToggle, true } })
-
-                        local customToggle = addToggle(box, 'DE_AuraCustomColor', {
-                            Text = 'Custom Aura Color', Default = false,
-                            Tooltip = 'Uses the three custom self / ESP aura colours.',
-                        })
-                        local customDep = box:AddDependencyBox()
-                        local colorPickers = {}
-                        for index = 1, 3 do
-                            local optionId = 'self_effects_aura_color' .. index
-                            local label = customDep:AddLabel('Aura color ' .. index)
-                            label:AddColorPicker(optionId, {
-                                Default = originalColors[index], Title = 'Aura color ' .. index,
-                            })
-                            colorPickers[index] = function()
-                                return registry('Options')[optionId]
-                            end
+                        local origColors = {}
+                        for i = 1, 3 do
+                            local o = Options['esp_effects_aura_color' .. i]
+                            origColors[i] = o and o.Value or Color3.fromRGB(166, 212, 255)
                         end
-                        customDep:SetupDependencies({ { customToggle, true } })
+                        local rainbowAura = addToggle(box, 'DE_AuraRainbow', { Text = 'Rainbow Aura', Default = false, Tooltip = 'Aura colours cycle through the rainbow.' })
+                        local raDep = box:AddDependencyBox()
+                        local raSpeed = addSlider(raDep, 'DE_AuraRainbowSpeed', { Text = 'Rainbow Speed', Default = 30, Min = 1, Max = 100, Suffix = '%' })
+                        raDep:SetupDependencies({ { rainbowAura, true } })
+                        local customAura = addToggle(box, 'DE_AuraCustomColor', { Text = 'Custom Aura Color', Default = false, Tooltip = 'Pick your own aura colours.' })
+                        local caDep = box:AddDependencyBox()
+                        local pickers = {}
+                        for i = 1, 3 do
+                            local lbl = caDep:AddLabel('Aura color ' .. i)
+                            lbl:AddColorPicker('DE_AuraColor' .. i, { Default = origColors[i], Title = 'Aura color ' .. i })
+                            pickers[i] = function() return Options['DE_AuraColor' .. i] end
+                        end
+                        caDep:SetupDependencies({ { customAura, true } })
                         placeGroupboxAbove(characterTab, box, 'third person')
 
-                        local function resolveFactory()
-                            local factory = rawget(genv, '__UE_EffectsFactory')
-                                or rawget(env, '__UE_EffectsFactory')
-                                or rawget(sharedEnv, '__UE_EffectsFactory')
-                            return type(factory) == 'function' and factory or nil
+                        local inst, active = nil, false
+                        local function removeSelf()
+                            if inst and active then pcall(function() inst:destroy('aura') end) end
+                            active = false
                         end
-                        local function resolveEffectsState()
-                            return rawget(genv, '__UE_EffectsState')
-                                or rawget(env, '__UE_EffectsState')
-                                or rawget(sharedEnv, '__UE_EffectsState')
+                        local function applySelf(char)
+                            if not char or not char.Parent then return end
+                            if type(factory) ~= 'function' then factory = rawget(genv, '__UE_EffectsFactory') end
+                            if type(factory) ~= 'function' then return end
+                            if type(inst) ~= 'table' then
+                                local ok, i = pcall(factory, 'esp')
+                                if not ok or type(i) ~= 'table' then return end
+                                inst = i
+                            end
+                            removeSelf()
+                            if pcall(function() inst:create(char, sel(selfStyle), 'aura') inst:update('aura') end) then active = true end
                         end
-
-                        local instance, selfActive = nil, false
-                        local factoryWarned = false
-                        local function createSelfEffectInstance()
-                            local factory = resolveFactory()
-                            local effectState = resolveEffectsState()
-                            local effectAssets = rawget(genv, '__UE_EffectsAssets')
-                                or rawget(env, '__UE_EffectsAssets')
-                                or rawget(sharedEnv, '__UE_EffectsAssets')
-                            if not effectAssets and type(effectState) == 'table' then
-                                effectAssets = effectState.assets
-                                    and effectState.assets.main
-                                    and effectState.assets.main.effects
-                            end
-                            if type(factory) ~= 'function' or not effectAssets then return nil end
-
-                            local madeOk, created = pcall(factory, 'self')
-                            if not madeOk or type(created) ~= 'table'
-                                or type(created.register) ~= 'function' then
-                                return nil
-                            end
-
-                            local registered = 0
-                            local registerOk = pcall(function()
-                                for _, category in ipairs(effectAssets:GetChildren()) do
-                                    for _, asset in ipairs(category:GetChildren()) do
-                                        created:register(category.Name, asset.Name, asset)
-                                        registered += 1
-                                    end
-                                end
-                            end)
-                            if not registerOk or registered == 0 then
-                                pcall(function() created:destroy('aura') end)
-                                return nil
-                            end
-                            if type(effectState) == 'table' then
-                                effectState.effects = type(effectState.effects) == 'table' and effectState.effects or {}
-                                effectState.effects.self_effects = created
-                            end
-                            rawset(genv, '__UE_SELF_EFFECTS_INSTANCE', created)
-                            return created
+                        local function syncEnemy()
+                            pcall(function() setNative(sel(enemyStyle)) auraToggle:SetValue(enemyT.Value == true) end)
+                            fireChanged()
                         end
-
-                        local function removeSelfAura()
-                            if instance and selfActive then
-                                pcall(function() instance:destroy('aura') end)
-                            end
-                            selfActive = false
-                        end
-
-                        local function applySelfAura(character)
-                            if not character or not character.Parent then return false end
-                            if type(instance) ~= 'table' then
-                                instance = createSelfEffectInstance()
-                            end
-                            if type(instance) ~= 'table' then
-                                if not factoryWarned then
-                                    factoryWarned = true
-                                    warn('[Unnamed Enhancements Aura Effects] native self-effects assets or factory are unavailable')
-                                end
-                                return false
-                            end
-                            removeSelfAura()
-                            local okApply = pcall(function()
-                                instance:create(character, selfStyle.Value, 'aura')
-                                instance:update('aura')
-                            end)
-                            selfActive = okApply
-                            return selfActive
-                        end
-
-                        local function requestSelfAura(character)
+                        selfT:OnChanged(function(on) if on then applySelf(localPlayer.Character) else removeSelf() end end)
+                        selfStyle:OnChanged(function() if selfT.Value then applySelf(localPlayer.Character) end end)
+                        enemyT:OnChanged(syncEnemy)
+                        enemyStyle:OnChanged(syncEnemy)
+                        local cc = localPlayer.CharacterAdded:Connect(function(c)
+                            -- Wait for the new body to load, then retry until the aura attaches.
                             task.spawn(function()
-                                for _ = 1, 24 do
-                                    if selfToggle.Value ~= true or localPlayer.Character ~= character then return end
-                                    if character and character:FindFirstChild('HumanoidRootPart')
-                                        and character:FindFirstChildOfClass('Humanoid') then
-                                        if applySelfAura(character) then return end
-                                    end
-                                    task.wait(0.25)
+                                for _ = 1, 40 do
+                                    if not selfT.Value or localPlayer.Character ~= c then return end
+                                    if c:FindFirstChild('HumanoidRootPart') and c:FindFirstChildOfClass('Humanoid') then break end
+                                    task.wait(0.1)
+                                end
+                                for _ = 1, 6 do
+                                    if not selfT.Value or localPlayer.Character ~= c then return end
+                                    applySelf(c)
+                                    if active then return end
+                                    task.wait(0.4)
                                 end
                             end)
-                        end
+                        end)
 
-                        local function fireEspChanged()
-                            local events = rawget(genv, '__UE_EffectsEvents')
-                                or rawget(env, '__UE_EffectsEvents')
-                                or rawget(sharedEnv, '__UE_EffectsEvents')
-                            local signal = type(events) == 'table' and type(events.events) == 'table'
-                                and events.events.esp_effects_changed
-                            if signal and type(signal.Fire) == 'function' then
-                                pcall(function() signal:Fire() end)
+                        local function setAuraColors(c1, c2, c3)
+                            for i, c in ipairs({ c1, c2, c3 }) do
+                                local o = Options['esp_effects_aura_color' .. i]
+                                if o then pcall(function() o:SetValueRGB(c) end) end
                             end
+                            if inst and active then pcall(function() inst:update('aura') end) end
                         end
-
-                        local function syncEnemyAura()
-                            if not auraDropdown or not auraToggle then return end
-                            pcall(function()
-                                auraDropdown:SetValue(enemyStyle.Value)
-                                auraToggle:SetValue(enemyToggle.Value == true)
-                            end)
-                            fireEspChanged()
-                        end
-
-                        selfToggle:OnChanged(function(enabled)
-                            if enabled then requestSelfAura(localPlayer.Character)
-                            else removeSelfAura() end
-                        end)
-                        selfStyle:OnChanged(function()
-                            if selfToggle.Value then requestSelfAura(localPlayer.Character) end
-                        end)
-                        enemyToggle:OnChanged(syncEnemyAura)
-                        enemyStyle:OnChanged(syncEnemyAura)
-
-                        local characterConnection = localPlayer.CharacterAdded:Connect(function(character)
-                            if selfToggle.Value then requestSelfAura(character) end
-                        end)
-                        onCleanup(function() characterConnection:Disconnect() end)
-
-                        local function setAuraColors(color1, color2, color3)
-                            for index, color in ipairs({ color1, color2, color3 }) do
-                                local selfOption = registry('Options')['self_effects_aura_color' .. index]
-                                local espOption = registry('Options')['esp_effects_aura_color' .. index]
-                                if selfOption then pcall(function() selfOption:SetValueRGB(color) end) end
-                                if espOption then pcall(function() espOption:SetValueRGB(color) end) end
-                            end
-                            if instance and selfActive then pcall(function() instance:update('aura') end) end
-                            local events = rawget(genv, '__UE_EffectsEvents')
-                                or rawget(env, '__UE_EffectsEvents')
-                                or rawget(sharedEnv, '__UE_EffectsEvents')
-                            local signal = type(events) == 'table' and type(events.events) == 'table'
-                                and events.events.esp_effects_color_changed
-                            if signal and type(signal.Fire) == 'function' then pcall(function() signal:Fire() end) end
-                        end
-
-                        local function applyStaticAuraColors()
-                            if rainbowToggle.Value == true then return end
-                            if customToggle.Value == true then
-                                local colors = {}
-                                for index = 1, 3 do
-                                    local picker = colorPickers[index]()
-                                    colors[index] = picker and picker.Value or originalColors[index]
-                                end
-                                setAuraColors(colors[1], colors[2], colors[3])
+                        local function applyStaticColors()
+                            if rainbowAura.Value then return end
+                            if customAura.Value then
+                                local c = {}
+                                for i = 1, 3 do local p = pickers[i](); c[i] = p and p.Value or origColors[i] end
+                                setAuraColors(c[1], c[2], c[3])
                             else
-                                setAuraColors(originalColors[1], originalColors[2], originalColors[3])
+                                setAuraColors(origColors[1], origColors[2], origColors[3])
                             end
                         end
-
-                        customToggle:OnChanged(applyStaticAuraColors)
-                        rainbowToggle:OnChanged(applyStaticAuraColors)
-                        for index = 1, 3 do
-                            local picker = colorPickers[index]()
-                            if picker and type(picker.OnChanged) == 'function' then
-                                picker:OnChanged(applyStaticAuraColors)
-                            end
+                        customAura:OnChanged(applyStaticColors)
+                        rainbowAura:OnChanged(applyStaticColors)
+                        for i = 1, 3 do
+                            local p = pickers[i]()
+                            if p and p.OnChanged then p:OnChanged(applyStaticColors) end
                         end
-
-                        local lastRainbow = 0
-                        local rainbowConnection = runService.Heartbeat:Connect(function()
-                            if rainbowToggle.Value ~= true then return end
+                        local lastRb = 0
+                        local rbConn = runService.Heartbeat:Connect(function()
+                            if not rainbowAura.Value then return end
                             local now = os.clock()
-                            if now - lastRainbow < 0.05 then return end
-                            lastRainbow = now
-                            local speed = (rainbowSpeed and tonumber(rainbowSpeed.Value)) or 30
-                            local hue = (now * (speed / 100)) % 1
-                            setAuraColors(
-                                Color3.fromHSV(hue, 1, 1),
-                                Color3.fromHSV((hue + 0.08) % 1, 1, 1),
-                                Color3.fromHSV((hue + 0.16) % 1, 1, 1)
-                            )
+                            if now - lastRb < 0.05 then return end
+                            lastRb = now
+                            local h = (now * ((raSpeed and raSpeed.Value or 30) / 100)) % 1
+                            setAuraColors(Color3.fromHSV(h, 1, 1), Color3.fromHSV((h + 0.08) % 1, 1, 1), Color3.fromHSV((h + 0.16) % 1, 1, 1))
                         end)
                         onCleanup(function()
-                            rainbowConnection:Disconnect()
-                            setAuraColors(originalColors[1], originalColors[2], originalColors[3])
+                            rbConn:Disconnect()
+                            setAuraColors(origColors[1], origColors[2], origColors[3])
                         end)
-
                         onCleanup(function()
-                            removeSelfAura()
-                            local selfEffects = rawget(genv, '__UE_SELF_EFFECTS_INSTANCE')
-                            if selfEffects == instance then rawset(genv, '__UE_SELF_EFFECTS_INSTANCE', nil) end
-                            pcall(function()
-                                if auraDropdown and auraToggle then
-                                    auraDropdown:SetValue(originalSelection)
-                                    auraToggle:SetValue(originalEnabled)
-                                end
-                            end)
-                            fireEspChanged()
+                            cc:Disconnect()
+                            removeSelf()
+                            pcall(function() setNative(origSel) auraToggle:SetValue(origEnabled) end)
+                            fireChanged()
                         end)
-
-                        if selfToggle.Value then requestSelfAura(localPlayer.Character) end
-                        if enemyToggle.Value then syncEnemyAura() end
                     end)
                     if not auraSetupOk then
-                        warn('[Unnamed Enhancements Aura Effects] ' .. tostring(auraSetupError))
+                        warn('[DevKage Aura Effects] ' .. tostring(auraSetupError))
                     end
 
                     ----------------------------------------------------------
@@ -499229,260 +498750,28 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         end)
                     end)
                 end)
-
-                --------------------------------------------------------------
-                -- AUTO LOAD / SILENT LOAD (marker-based, current source URL)
-                --------------------------------------------------------------
-                local function writeMueMarker(path, value)
-                    if type(writefile) ~= 'function' then
-                        return false, 'writefile unavailable'
+                local saveManager = genv.SaveManager or env.SaveManager
+                if saveManager and type(saveManager.ApplyPendingConfig) == 'function' then
+                    pcall(saveManager.ApplyPendingConfig, saveManager)
+                end
+                -- Nebula's counter modes intentionally alter the local character's vertical
+                -- position. Do not let a saved Enabled=true state launch it automatically
+                -- during script startup; the user can still enable it manually in the UI.
+                pcall(function()
+                    local liveToggles = rawget(env, 'Toggles')
+                    if type(liveToggles) ~= 'table' then
+                        liveToggles = rawget(genv, 'Toggles')
                     end
-                    local ok, err = pcall(writefile, path, tostring(value or ''))
-                    if not ok then return false, tostring(err) end
-                    return true
-                end
-
-                local function deleteMueFile(path)
-                    if type(delfile) == 'function' then
-                        pcall(delfile, path)
-                    elseif type(writefile) == 'function' then
-                        pcall(writefile, path, 'return')
+                    local enabledControl = type(liveToggles) == 'table'
+                        and liveToggles.Nebula_Enabled or nil
+                    if enabledControl and enabledControl.Value == true then
+                        if type(enabledControl.SetValue) == 'function' then
+                            enabledControl:SetValue(false)
+                        else
+                            enabledControl.Value = false
+                        end
                     end
-                end
-
-                local staleMueAutoexecPaths = {
-                    'autoexec/fake_enhancements.lua',
-                    'AutoExec/fake_enhancements.lua',
-                    'AutoExecute/fake_enhancements.lua',
-                    'Autoexec/unnamed_enhancements.lua',
-                    'AutoExec/unnamed_enhancements.lua',
-                    'AutoExecute/unnamed_enhancements.lua',
-                    'autoexec/dev_enhancements.lua',
-                    'AutoExec/dev_enhancements.lua',
-                    'AutoExecute/dev_enhancements.lua',
-                }
-                local function cleanStaleMueAutoexec(keepPath)
-                    for _, path in ipairs(staleMueAutoexecPaths) do
-                        if path ~= keepPath then deleteMueFile(path) end
-                    end
-                end
-
-                local mueAutoexecSource = string.format([==[
-local function markerEnabled(path, allowWhenIsfileUnavailable)
-    local hasIsfile = type(isfile) == 'function'
-    local exists
-    if hasIsfile then
-        local ok, value = pcall(isfile, path)
-        if ok then
-            exists = value == true
-            if not exists then return false end
-        end
-    end
-    if type(readfile) == 'function' and exists ~= false then
-        local ok, value = pcall(readfile, path)
-        if ok and type(value) == 'string' then
-            return value:gsub('%%s+', '') ~= '0'
-        end
-    end
-    if exists == true then return true end
-    return not hasIsfile and allowWhenIsfileUnavailable == true
-end
-
-if game.GameId ~= 6035872082 or not markerEnabled('LOAD_PERSISTENT', true) then return end
-if markerEnabled('LOAD_SILENTLY', false) then
-    SILENT = true
-    local globalEnv = (type(getgenv) == 'function' and getgenv()) or _G
-    if type(globalEnv) == 'table' then globalEnv.SILENT = true end
-end
-
-local Players = game:GetService('Players')
-local deadline = os.clock() + 120
-while not game:IsLoaded() and os.clock() < deadline do task.wait(0.25) end
-local player = Players.LocalPlayer
-while not player and os.clock() < deadline do task.wait(0.25); player = Players.LocalPlayer end
-if not game:IsLoaded() or not player then return end
-while not player:FindFirstChild('PlayerScripts') and os.clock() < deadline do task.wait(0.25) end
-if not player:FindFirstChild('PlayerScripts') then return end
-task.wait(0.5)
-if not markerEnabled('LOAD_PERSISTENT', true) then return end
-
-local compiler = loadstring or load
-if type(compiler) ~= 'function' then return end
-local okRead, source = pcall(function()
-    return game:HttpGet(%q .. '?_=' .. tostring(os.time()))
-end)
-if not okRead or type(source) ~= 'string' or #source == 0 then
-    warn('[Unnamed Enhancements AutoLoad] current source download failed: ' .. tostring(source))
-    return
-end
-local okCompile, chunk, compileError = pcall(compiler, source)
-if not okCompile or type(chunk) ~= 'function' then
-    warn('[Unnamed Enhancements AutoLoad] compile failed: ' .. tostring(compileError or chunk))
-    return
-end
-if type(setfenv) == 'function' and type(getfenv) == 'function' then pcall(setfenv, chunk, getfenv()) end
-local okRun, runError = pcall(chunk)
-if not okRun then warn('[Unnamed Enhancements AutoLoad] execution failed: ' .. tostring(runError)) end
-]==], MUE_AUTOLOAD_URL)
-
-                local function installMueAutoload(enabled)
-                    if enabled == true then
-                        if type(writefile) ~= 'function' then
-                            warn('[Unnamed Enhancements AutoLoad] writefile is unavailable; cannot install executor autoexec')
-                            return false
-                        end
-                        if type(makefolder) == 'function' then pcall(makefolder, 'autoexec') end
-                        local wrote, writeError = pcall(writefile, MUE_AUTOEXEC_PATH, mueAutoexecSource)
-                        if not wrote then
-                            warn('[Unnamed Enhancements AutoLoad] autoexec install failed: ' .. tostring(writeError))
-                            return false
-                        end
-                        if type(readfile) == 'function' then
-                            local readOk, installedSource = pcall(readfile, MUE_AUTOEXEC_PATH)
-                            if readOk and type(installedSource) == 'string'
-                                and installedSource ~= mueAutoexecSource then
-                                warn('[Unnamed Enhancements AutoLoad] autoexec verification mismatch')
-                                return false
-                            end
-                        end
-                        local markerOk, markerError = writeMueMarker('LOAD_PERSISTENT', '')
-                        if not markerOk then
-                            warn('[Unnamed Enhancements AutoLoad] marker install failed: ' .. tostring(markerError))
-                            deleteMueFile(MUE_AUTOEXEC_PATH)
-                            return false
-                        end
-                        cleanStaleMueAutoexec(MUE_AUTOEXEC_PATH)
-                        pcall(__mue_register_teleport_once)
-                        return true
-                    end
-
-                    -- A stale executor copy becomes inert even when delfile is unavailable.
-                    writeMueMarker('LOAD_PERSISTENT', '0')
-                    deleteMueFile(MUE_AUTOEXEC_PATH)
-                    cleanStaleMueAutoexec(nil)
-                    __mue_teleport_queued = false
-                    return true
-                end
-
-                local function setMueSilent(enabled)
-                    local ok, err
-                    if enabled == true then
-                        ok, err = writeMueMarker('LOAD_SILENTLY', '')
-                    else
-                        ok, err = writeMueMarker('LOAD_SILENTLY', '0')
-                    end
-                    __mue_apply_silent(enabled == true)
-                    if not ok then warn('[Unnamed Enhancements Silent Load] ' .. tostring(err)) end
-                    return ok
-                end
-
-                local autoloadToggles = registry('Toggles')
-                local autoLoadControl = autoloadToggles.auto_load_enabled
-                local silentLoadControl = autoloadToggles.auto_load_silent
-                local persistentEnabled = __mue_marker_enabled('LOAD_PERSISTENT', false)
-                local silentEnabled = __mue_marker_enabled('LOAD_SILENTLY', false)
-
-                if autoLoadControl and type(autoLoadControl.OnChanged) == 'function' then
-                    autoLoadControl:OnChanged(function(value)
-                        installMueAutoload(value == true)
-                    end)
-                    if autoLoadControl.Value ~= persistentEnabled then
-                        pcall(autoLoadControl.SetValue, autoLoadControl, persistentEnabled)
-                    elseif persistentEnabled then
-                        installMueAutoload(true)
-                    end
-                else
-                    warn('[Unnamed Enhancements AutoLoad] native auto_load_enabled toggle was not found')
-                end
-
-                if silentLoadControl and type(silentLoadControl.OnChanged) == 'function' then
-                    silentLoadControl:OnChanged(function(value)
-                        setMueSilent(value == true)
-                    end)
-                    if silentLoadControl.Value ~= silentEnabled then
-                        pcall(silentLoadControl.SetValue, silentLoadControl, silentEnabled)
-                    else
-                        __mue_apply_silent(silentEnabled)
-                    end
-                else
-                    __mue_apply_silent(silentEnabled)
-                    warn('[Unnamed Enhancements Silent Load] native auto_load_silent toggle was not found')
-                end
-
-                local previousTeleportConnection = rawget(genv, '__MUE_AUTOLOAD_TELEPORT_CONNECTION')
-                if previousTeleportConnection then
-                    pcall(function() previousTeleportConnection:Disconnect() end)
-                end
-                local teleportConnection
-                if localPlayer and localPlayer.OnTeleport then
-                    teleportConnection = localPlayer.OnTeleport:Connect(function()
-                        if __mue_marker_enabled('LOAD_PERSISTENT', false) then
-                            pcall(__mue_register_teleport_once)
-                        end
-                    end)
-                    rawset(genv, '__MUE_AUTOLOAD_TELEPORT_CONNECTION', teleportConnection)
-                    onCleanup(function()
-                        if teleportConnection then
-                            pcall(function() teleportConnection:Disconnect() end)
-                            if rawget(genv, '__MUE_AUTOLOAD_TELEPORT_CONNECTION') == teleportConnection then
-                                rawset(genv, '__MUE_AUTOLOAD_TELEPORT_CONNECTION', nil)
-                            end
-                        end
-                    end)
-                end
-
-                local saveManager = rawget(env, 'SaveManager')
-                    or rawget(genv, 'SaveManager')
-                    or rawget(sharedEnv, 'SaveManager')
-                if type(saveManager) == 'table' then
-                    saveManager.Ignore = type(saveManager.Ignore) == 'table' and saveManager.Ignore or {}
-                    -- These are marker-backed launcher preferences, not config values.
-                    saveManager.Ignore.auto_load_enabled = true
-                    saveManager.Ignore.auto_load_silent = true
-                    task.defer(function()
-                        local managerDeadline = os.clock() + 8
-                        while (type(saveManager.LoadAutoloadConfig) ~= 'function'
-                            or type(saveManager.Folder) ~= 'string' or saveManager.Folder == '')
-                            and os.clock() < managerDeadline do
-                            task.wait(0.05)
-                        end
-                        if type(saveManager.LoadAutoloadConfig) ~= 'function'
-                            or type(saveManager.Folder) ~= 'string' or saveManager.Folder == '' then
-                            warn('[Unnamed Enhancements AutoConfig] current SaveManager was not ready')
-                            return
-                        end
-
-                        local okLoad, loaded, loadError = pcall(saveManager.LoadAutoloadConfig, saveManager)
-                        if not okLoad then
-                            warn('[Unnamed Enhancements AutoConfig] load threw an error: ' .. tostring(loaded))
-                            return
-                        end
-                        if loaded == false and loadError ~= 'autoload config not selected' then
-                            warn('[Unnamed Enhancements AutoConfig] ' .. tostring(loadError))
-                            return
-                        end
-
-                        local pendingDeadline = os.clock() + 8
-                        local remaining = 0
-                        repeat
-                            if type(saveManager.ApplyPendingConfig) ~= 'function' then break end
-                            local okPending, pendingCount = pcall(saveManager.ApplyPendingConfig, saveManager)
-                            if not okPending then
-                                warn('[Unnamed Enhancements AutoConfig] pending restore failed: ' .. tostring(pendingCount))
-                                break
-                            end
-                            remaining = tonumber(pendingCount) or 0
-                            if remaining <= 0 then break end
-                            task.wait(0.08)
-                        until os.clock() >= pendingDeadline
-
-                        if remaining > 0 then
-                            warn('[Unnamed Enhancements AutoConfig] ' .. tostring(remaining) .. ' settings were not registered before timeout')
-                        end
-                    end)
-                else
-                    warn('[Unnamed Enhancements AutoConfig] current SaveManager was not found')
-                end
+                end)
                 genv.__UE_ADDON_ERROR = not okAll and tostring(errAll) or nil
                 genv.__UE_ADDON_READY = true
                 if not okAll then warn('[DevKage addon] ' .. tostring(errAll)) end
@@ -499494,7 +498783,626 @@ if not __mue_addon_ok then
     warn('[Unnamed Enhancements] Add-on startup failed:', tostring(__mue_addon_err))
 end
 
+-- AutoLoad / Silent Load: the executor launcher always reads this exact build's
+-- source file. For loadstring-based installs, an explicit __UE_AUTOLOAD_SOURCE_URL
+-- must be provided; there is deliberately no implicit fallback to an old URL.
+do
+    local function __mue_env()
+        if type(getgenv) == 'function' then
+            local ok, value = pcall(getgenv)
+            if ok and type(value) == 'table' then return value end
+        end
+        return _G
+    end
+    local function __mue_notify(message)
+        local env = __mue_env()
+        local library = rawget(env, 'Library') or rawget(sharedEnv, 'Library')
+        if library and type(library.Notify) == 'function' then
+            pcall(library.Notify, library, tostring(message), 5)
+        else
+            warn('[UE AutoLoad] ' .. tostring(message))
+        end
+    end
+    local function __mue_file_source()
+        local env = __mue_env()
+        local candidates = {}
+        if type(__mue_source_path) == 'string' then candidates[#candidates + 1] = __mue_source_path end
+        if __mue_autoexec_launch and type(__mue_launch_source_path) == 'string' then
+            candidates[#candidates + 1] = __mue_launch_source_path
+        end
+        local explicitPath = rawget(env, '__UE_AUTOLOAD_SOURCE_PATH')
+        if type(explicitPath) == 'string' then candidates[#candidates + 1] = explicitPath end
+        for _, candidatePath in ipairs(candidates) do
+            if type(candidatePath) == 'string' and candidatePath ~= '' then
+                local ok, exists = pcall(function()
+                    return type(isfile) == 'function' and isfile(candidatePath)
+                end)
+                if ok and exists then return 'file', candidatePath end
+            end
+        end
+        local url = __mue_autoexec_launch and __mue_launch_source_url or nil
+        if type(url) ~= 'string' or not url:match('^https?://') then
+            url = rawget(env, '__UE_AUTOLOAD_SOURCE_URL')
+        end
+        if type(url) == 'string' and url:match('^https?://') then return 'url', url end
+        return nil, nil
+    end
+    local function __mue_loader_text(sourceType, sourceValue, expectedToken)
+        local sourceExpr
+        local sourceIdentityLine
+        if sourceType == 'file' then
+            sourceExpr = '(assert(type(readfile) == "function", "readfile unavailable") and readfile(' .. string.format('%q', sourceValue) .. '))'
+            sourceIdentityLine = 'env.__UE_AUTOLOAD_LAUNCH_SOURCE_PATH = ' .. string.format('%q', sourceValue) .. '\nenv.__UE_AUTOLOAD_LAUNCH_SOURCE_URL = nil'
+        else
+            sourceExpr = 'game:HttpGet(' .. string.format('%q', sourceValue) .. ')'
+            sourceIdentityLine = 'env.__UE_AUTOLOAD_LAUNCH_SOURCE_URL = ' .. string.format('%q', sourceValue) .. '\nenv.__UE_AUTOLOAD_LAUNCH_SOURCE_PATH = nil'
+        end
+        return table.concat({
+            'if game.GameId ~= 6035872082 then return end',
+            'local env = (type(getgenv) == "function" and getgenv()) or _G',
+            'local jobKey = tostring(game.PlaceId) .. ":" .. tostring(game.JobId)',
+            'if env.__UE_AUTOLOAD_JOB == jobKey then return end',
+            'local enabled = false',
+            'pcall(function() enabled = type(isfile) == "function" and isfile(' .. string.format('%q', __mue_autoload_marker) .. ') == true and type(readfile) == "function" and readfile(' .. string.format('%q', __mue_autoload_marker) .. ') == ' .. string.format('%q', expectedToken) .. ' end)',
+            'if not enabled then return end',
+            'local silent = false',
+            'pcall(function() silent = type(isfile) == "function" and isfile(' .. string.format('%q', __mue_silent_marker) .. ') == true and type(readfile) == "function" and readfile(' .. string.format('%q', __mue_silent_marker) .. ') == "1" end)',
+            'env.__UE_SILENT_LOAD = silent',
+            sourceIdentityLine,
+            'env.__UE_AUTOLOAD_LAUNCHING = true',
+            'local source = ' .. sourceExpr,
+            'assert(type(source) == "string" and #source > 0, "AutoLoad source is empty")',
+            'local fn, compileError = loadstring(source)',
+            'assert(type(fn) == "function", compileError or "AutoLoad compile failed")',
+            'local ok, result = pcall(fn)',
+            'env.__UE_AUTOLOAD_LAUNCHING = false',
+            'env.__UE_AUTOLOAD_LAUNCH_SOURCE_PATH = nil',
+            'env.__UE_AUTOLOAD_LAUNCH_SOURCE_URL = nil',
+            'if not ok then error(result, 0) end',
+            'if type(result) == "table" and result.status == "error" then error(result.error or "AutoLoad execution failed", 0) end',
+            'if type(result) ~= "table" or result.build ~= "v7-autoload-config-silent" then error("AutoLoad loaded an unexpected or already-running build", 0) end',
+            'env.__UE_AUTOLOAD_JOB = jobKey',
+            'return result',
+        }, '\n')
+    end
+
+    local function __mue_write_silent_marker(enabled)
+        local env = __mue_env()
+        env.__UE_SILENT_LOAD = enabled == true
+        if type(makefolder) == 'function' then pcall(makefolder, __mue_autoexec_folder) end
+        if type(writefile) == 'function' then
+            local ok, result = pcall(writefile, __mue_silent_marker, enabled and '1' or '0')
+            if not ok or result == false then
+                if not enabled and type(delfile) == 'function' then
+                    pcall(delfile, __mue_silent_marker)
+                else
+                    warn('[UE Silent Load] Could not persist silent preference:', result)
+                end
+            end
+        elseif not enabled and type(delfile) == 'function' then
+            pcall(delfile, __mue_silent_marker)
+        elseif enabled then
+            warn('[UE Silent Load] writefile is unavailable; the preference cannot persist.')
+        end
+    end
+    local function __mue_queue_teleport(loaderText)
+        local env = __mue_env()
+        local queue = rawget(env, 'queue_on_teleport') or rawget(env, 'queueonteleport')
+            or rawget(_G, 'queue_on_teleport') or rawget(_G, 'queueonteleport')
+        if type(queue) ~= 'function' then
+            local synApi = rawget(env, 'syn') or rawget(_G, 'syn')
+            local fluxusApi = rawget(env, 'fluxus') or rawget(_G, 'fluxus')
+            if type(synApi) == 'table' then queue = synApi.queue_on_teleport end
+            if type(queue) ~= 'function' and type(fluxusApi) == 'table' then queue = fluxusApi.queue_on_teleport end
+        end
+        if type(queue) ~= 'function' then return false, 'queue_on_teleport unavailable' end
+        local ok, result = pcall(queue, loaderText)
+        if not ok or result == false then return false, result end
+        return true
+    end
+
+    local function __mue_enable_autoload(enabled)
+        local env = __mue_env()
+        enabled = enabled == true
+        env.__UE_AUTOLOAD_ENABLED = enabled
+        if not enabled then
+            local invalidated = false
+            if type(writefile) == 'function' then
+                local ok, result = pcall(writefile, __mue_autoload_marker, '0')
+                invalidated = ok and result ~= false
+            end
+            if type(delfile) == 'function' then
+                pcall(delfile, __mue_autoexec_file)
+                local ok = pcall(delfile, __mue_autoload_marker)
+                invalidated = invalidated or ok
+            end
+            if not invalidated and type(isfile) == 'function' then
+                local ok, exists = pcall(isfile, __mue_autoload_marker)
+                if ok and exists then
+                    __mue_notify('AutoLoad could not invalidate its saved launcher marker; a previously queued loader may still be active.')
+                    return false
+                end
+            end
+            return true
+        end
+        local sourceType, sourceValue = __mue_file_source()
+        if not sourceType then
+            __mue_notify('AutoLoad needs a file-based launch, or set getgenv().__UE_AUTOLOAD_SOURCE_URL to the exact current build URL. No older remote loader will be used.')
+            env.__UE_AUTOLOAD_ENABLED = false
+            return false
+        end
+        local token = tostring(os.time()) .. '-' .. tostring(math.floor(os.clock() * 1000000))
+        local loader = __mue_loader_text(sourceType, sourceValue, token)
+        if type(makefolder) == 'function' then pcall(makefolder, __mue_autoexec_folder) end
+        if type(writefile) ~= 'function' then
+            __mue_notify('AutoLoad could not create its executor launcher: writefile is unavailable.')
+            env.__UE_AUTOLOAD_ENABLED = false
+            return false
+        end
+        local markerOk, markerResult = pcall(writefile, __mue_autoload_marker, token)
+        if not markerOk or markerResult == false then
+            pcall(writefile, __mue_autoload_marker, '0')
+            if type(delfile) == 'function' then pcall(delfile, __mue_autoload_marker) end
+            __mue_notify('AutoLoad could not persist its enabled state: ' .. tostring(markerResult))
+            env.__UE_AUTOLOAD_ENABLED = false
+            return false
+        end
+        local wrote, writeResult = pcall(writefile, __mue_autoexec_file, loader)
+        if not wrote or writeResult == false then
+            pcall(writefile, __mue_autoload_marker, '0')
+            if type(delfile) == 'function' then pcall(delfile, __mue_autoexec_file) end
+            __mue_notify('AutoLoad could not write its launcher: ' .. tostring(writeResult))
+            env.__UE_AUTOLOAD_ENABLED = false
+            return false
+        end
+        -- Queue the same exact-source loader for teleports. The generation marker
+        -- makes older queued copies inert, and the per-job guard prevents duplicate
+        -- execution if the executor also runs its autoexec file after teleporting.
+        local queued, queueError = __mue_queue_teleport(loader)
+        if not queued then
+            warn('[UE AutoLoad] Executor autoexec is saved, but teleport queue is unavailable:', queueError)
+        end
+        return true
+    end
+
+    task.spawn(function()
+        local env = __mue_env()
+        local autoLoadToggle, silentToggle
+        for _ = 1, 100 do
+            local toggles = rawget(env, 'Toggles') or rawget(sharedEnv, 'Toggles') or rawget(_G, 'Toggles')
+            if type(toggles) == 'table' then
+                autoLoadToggle = toggles.auto_load_enabled
+                silentToggle = toggles.auto_load_silent
+                if autoLoadToggle and silentToggle then break end
+            end
+            task.wait(0.1)
+        end
+        if not autoLoadToggle or not silentToggle then
+            warn('[UE AutoLoad] Native AutoLoad controls were not found; AutoLoad hooks were not installed.')
+            return
+        end
+
+        -- Detach the old obfuscated callbacks so two loaders cannot race or
+        -- overwrite the currently selected source with a legacy remote version.
+        autoLoadToggle.Callback = function() end
+        if type(autoLoadToggle.ChangedFuncs) == 'table' then table.clear(autoLoadToggle.ChangedFuncs) end
+        silentToggle.Callback = function() end
+        if type(silentToggle.ChangedFuncs) == 'table' then table.clear(silentToggle.ChangedFuncs) end
+
+        local autoloadBusy = false
+        local function updateAutoLoad(value)
+            if autoloadBusy then return end
+            autoloadBusy = true
+            local ok, result = pcall(__mue_enable_autoload, value)
+            if not ok or result ~= true then
+                if not ok then warn('[UE AutoLoad] Setup failed:', result) end
+                __mue_env().__UE_AUTOLOAD_ENABLED = false
+                if autoLoadToggle.Value == true and type(autoLoadToggle.SetValue) == 'function' then
+                    pcall(autoLoadToggle.SetValue, autoLoadToggle, false)
+                end
+            end
+            autoloadBusy = false
+        end
+        local function updateSilent(value)
+            __mue_write_silent_marker(value == true)
+        end
+        if type(autoLoadToggle.OnChanged) == 'function' then
+            autoLoadToggle:OnChanged(updateAutoLoad)
+        end
+        if type(silentToggle.OnChanged) == 'function' then
+            silentToggle:OnChanged(updateSilent)
+        end
+        -- OnChanged only subscribes; it does not apply the current saved value.
+        -- Initialize both features now so a config-loaded true value actually writes
+        -- the current launcher's source and silent preference on this execution.
+        updateAutoLoad(autoLoadToggle.Value == true)
+        updateSilent(silentToggle.Value == true)
+
+        -- Silent Load is only applied to this script when it was started by
+        -- the generated AutoLoad launcher; a manual execution always shows UI.
+        if __mue_autoexec_launch and autoLoadToggle.Value == true and silentToggle.Value == true then
+            task.defer(function()
+                local library = rawget(__mue_env(), 'Library') or rawget(sharedEnv, 'Library')
+                if type(library) == 'table' and type(library.IsVisible) == 'function'
+                    and type(library.Toggle) == 'function' then
+                    local ok, visible = pcall(library.IsVisible, library)
+                    if ok and visible == true then pcall(library.Toggle, library) end
+                end
+            end)
+        end
+    end)
+end
+
+-- Ensure the selected Auto Config is loaded once, then re-apply entries whose
+-- add-on controls were registered after the native config pass.
+task.defer(function()
+    local deadline = os.clock() + 24
+    local manager
+    repeat
+        local env = (type(getgenv) == 'function' and getgenv()) or _G
+        manager = rawget(env, 'SaveManager') or rawget(sharedEnv, 'SaveManager')
+        if type(manager) == 'table' then
+            if manager.__MUE_AUTOLOAD_CONFIG_CALLED ~= true and type(manager.LoadAutoloadConfig) == 'function' then
+                local ok, loadError = pcall(manager.LoadAutoloadConfig, manager)
+                if not ok then warn('[UE Auto Config] Autoload config pass failed:', loadError) end
+            end
+            if type(manager.ApplyPendingConfig) == 'function' then
+                pcall(manager.ApplyPendingConfig, manager, 2)
+            end
+            local pending = type(manager.PendingConfig) == 'table' and #manager.PendingConfig or 0
+            if pending == 0 then return end
+        end
+        task.wait(0.15)
+    until os.clock() >= deadline
+    if type(manager) ~= 'table' then
+        warn('[UE Auto Config] SaveManager was not available; autoload config could not be applied.')
+    elseif type(manager.PendingConfig) == 'table' and #manager.PendingConfig > 0 then
+        warn('[UE Auto Config] Some saved settings did not match controls in this build:', #manager.PendingConfig)
+    end
+end)
 
 
+-- ESP > Yourself: controls are inserted into the existing groupbox that owns Skeleton.
+-- No new ESP groupbox or separate section is created.
+do
+    local function installMueSelfEsp()
+        local env = (type(getgenv) == 'function' and getgenv()) or _G
+        local oldTeardown = rawget(env, '__MUE_SELF_ESP_TEARDOWN')
+        if type(oldTeardown) == 'function' then pcall(oldTeardown) end
+        rawset(env, '__MUE_SELF_ESP_INSTALLED', nil)
+
+        local tabs = rawget(env, '__MUE_TABS')
+        if type(tabs) ~= 'table' then
+            local library = rawget(env, 'Library')
+            tabs = type(library) == 'table' and rawget(library, 'Tabs') or nil
+        end
+        local espTab = type(tabs) == 'table' and (tabs.esp or tabs.visuals or tabs.ESP) or nil
+        if not espTab or type(espTab.AddLeftTabbox) ~= 'function' then return false end
+
+        -- Match the working R43 placement: ESP tab -> left tabbox -> Options.
+        local optionsTabbox = espTab:AddLeftTabbox()
+        local optionsTab = optionsTabbox and optionsTabbox:AddTab('options')
+        if not optionsTab then return false end
+
+        local player = game:GetService('Players').LocalPlayer
+        local runService = game:GetService('RunService')
+        local box = optionsTab
+        local toggle = box:AddToggle('esp_self', {
+            Text = 'Self ESP', Default = false,
+            Tooltip = 'Shows YOU above your character while a void-related mode is active.',
+        })
+        local enabledDep = box:AddDependencyBox()
+        local avatarToggle = enabledDep:AddToggle('esp_self_avatar_view', {
+            Text = 'Avatar View', Default = false,
+            Tooltip = 'Shows a translucent local avatar preview while a void-related mode is active.',
+        })
+        local syncToggle = enabledDep:AddToggle('esp_self_sync_ui_color', {
+            Text = 'Sync UI Color', Default = false,
+            Tooltip = 'Uses the current UI accent, including the live UI Wave color. Off uses rainbow.',
+        })
+        local textTransparency = enabledDep:AddSlider('esp_self_text_transparency', {
+            Text = 'Yourself Transparency', Default = 0, Min = 0, Max = 100, Rounding = 0, Suffix = '%',
+        })
+        local textSize = enabledDep:AddSlider('esp_self_text_size', {
+            Text = 'Yourself Size', Default = 64, Min = 16, Max = 100, Rounding = 0,
+        })
+        enabledDep:SetupDependencies({ { toggle, true } })
+
+        local avatarDep = box:AddDependencyBox()
+        local avatarTransparency = avatarDep:AddSlider('esp_self_avatar_transparency', {
+            Text = 'Avatar Transparency', Default = 55, Min = 0, Max = 100, Rounding = 0, Suffix = '%',
+        })
+        local avatarSize = avatarDep:AddSlider('esp_self_avatar_size', {
+            Text = 'Avatar Size', Default = 100, Min = 50, Max = 200, Rounding = 0, Suffix = '%',
+        })
+        avatarDep:SetupDependencies({ { toggle, true }, { avatarToggle, true } })
+
+        local connection, destroyConnection
+        local billboard, anchor
+        local avatarClone, avatarHighlight
+        local sourceCharacter, sourceParts, cloneParts
+        local cloneScale = nil
+        local lastUpdate = 0
+        local lastAvatarTransparency = nil
+
+        local function getLiveToggles()
+            local a = rawget(env, 'Toggles')
+            local globalEnv = type(getgenv) == 'function' and getgenv() or _G
+            local b = type(globalEnv) == 'table' and rawget(globalEnv, 'Toggles') or nil
+            return type(a) == 'table' and a or {}, type(b) == 'table' and b or {}
+        end
+
+        local function modeActive()
+            local a, b = getLiveToggles()
+            for _, id in ipairs({
+                'ragebot_god_mode', 'ragebot_underground', 'ragebot_baiting',
+                'ragebot_void_spam', 'fake_position_enabled', 'ragebot_enabled',
+            }) do
+                local item = a[id] or b[id]
+                if item and item.Value == true then return true end
+            end
+            return false
+        end
+
+        local function selectedColor()
+            if syncToggle.Value == true then
+                local library = rawget(env, 'Library')
+                local globalEnv = type(getgenv) == 'function' and getgenv() or _G
+                if type(library) ~= 'table' and type(globalEnv) == 'table' then library = rawget(globalEnv, 'Library') end
+                local accent = type(library) == 'table' and library.AccentColor or nil
+                if typeof(accent) == 'Color3' then return accent end
+            end
+            return Color3.fromHSV((os.clock() * 0.35) % 1, 0.95, 1)
+        end
+
+        local function destroyAvatar()
+            if avatarHighlight then pcall(function() avatarHighlight:Destroy() end) end
+            avatarHighlight = nil
+            if avatarClone then pcall(function() avatarClone:Destroy() end) end
+            avatarClone, sourceCharacter, sourceParts, cloneParts = nil, nil, nil, nil
+            cloneScale, lastAvatarTransparency = nil, nil
+        end
+
+        local function cleanupVisuals()
+            if billboard then pcall(function() billboard:Destroy() end) end
+            billboard = nil
+            if anchor then pcall(function() anchor:Destroy() end) end
+            anchor = nil
+            destroyAvatar()
+        end
+
+        local function createAvatar(character, targetCFrame)
+            destroyAvatar()
+            if not character or not character.Parent then return false end
+            local oldArchivable = character.Archivable
+            local clone
+            local ok = pcall(function()
+                character.Archivable = true
+                clone = character:Clone()
+            end)
+            pcall(function() character.Archivable = oldArchivable end)
+            if not ok or not clone then return false end
+
+            for _, descendant in ipairs(clone:GetDescendants()) do
+                if descendant:IsA('Script') or descendant:IsA('LocalScript') or descendant:IsA('ModuleScript') then
+                    pcall(function() descendant:Destroy() end)
+                elseif descendant:IsA('BasePart') then
+                    descendant.Anchored = true
+                    descendant.CanCollide = false
+                    descendant.CanTouch = false
+                    descendant.CanQuery = false
+                    descendant.CastShadow = false
+                    descendant.Massless = true
+                end
+            end
+            local sourceRoot = character:FindFirstChild('HumanoidRootPart')
+            local cloneRoot = clone:FindFirstChild('HumanoidRootPart')
+            if not sourceRoot or not cloneRoot then
+                pcall(function() clone:Destroy() end)
+                return false
+            end
+
+            sourceParts, cloneParts = {}, {}
+            for _, descendant in ipairs(character:GetDescendants()) do
+                if descendant:IsA('BasePart') then sourceParts[#sourceParts + 1] = descendant end
+            end
+            for _, descendant in ipairs(clone:GetDescendants()) do
+                if descendant:IsA('BasePart') then cloneParts[#cloneParts + 1] = descendant end
+            end
+            if #sourceParts ~= #cloneParts then
+                pcall(function() clone:Destroy() end)
+                sourceParts, cloneParts = nil, nil
+                return false
+            end
+
+            clone.Name = 'MUE_LocalAvatarView'
+            clone.Parent = workspace
+            avatarClone = clone
+            sourceCharacter = character
+            cloneScale = nil
+            lastAvatarTransparency = nil
+
+            avatarHighlight = Instance.new('Highlight')
+            avatarHighlight.Name = 'MUE_LocalAvatarOutline'
+            avatarHighlight.Adornee = clone
+            avatarHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            avatarHighlight.FillTransparency = 1
+            avatarHighlight.OutlineTransparency = 0.18
+            avatarHighlight.Parent = clone
+            pcall(function() clone:PivotTo(targetCFrame) end)
+            return true
+        end
+
+        local function updateAvatar(targetCFrame, character, color)
+            if avatarToggle.Value ~= true or not targetCFrame or not character or not character.Parent then
+                destroyAvatar()
+                return
+            end
+            if not avatarClone or not avatarClone.Parent or sourceCharacter ~= character then
+                if not createAvatar(character, targetCFrame) then return end
+            end
+            local sourceRoot = character:FindFirstChild('HumanoidRootPart')
+            if not sourceRoot then destroyAvatar(); return end
+
+            local scale = math.clamp((tonumber(avatarSize.Value) or 100) / 100, 0.5, 2)
+            if cloneScale ~= scale then
+                pcall(function() avatarClone:ScaleTo(scale) end)
+                cloneScale = scale
+            end
+            local transparency = math.clamp((tonumber(avatarTransparency.Value) or 55) / 100, 0, 1)
+            if lastAvatarTransparency ~= transparency then
+                for _, part in ipairs(cloneParts or {}) do
+                    if part and part.Parent then part.Transparency = transparency end
+                end
+                for _, descendant in ipairs(avatarClone:GetDescendants()) do
+                    if descendant:IsA('Decal') or descendant:IsA('Texture') then
+                        descendant.Transparency = transparency
+                    end
+                end
+                lastAvatarTransparency = transparency
+            end
+            if avatarHighlight then
+                avatarHighlight.OutlineColor = color
+                avatarHighlight.FillColor = color
+                avatarHighlight.OutlineTransparency = math.clamp(transparency * 0.65, 0.05, 0.85)
+                avatarHighlight.FillTransparency = 1
+            end
+
+            local scaleVector = scale
+            local count = math.min(#sourceParts, #cloneParts)
+            for index = 1, count do
+                local sourcePart = sourceParts[index]
+                local clonePart = cloneParts[index]
+                if sourcePart and sourcePart.Parent and clonePart and clonePart.Parent then
+                    local relative = sourceRoot.CFrame:ToObjectSpace(sourcePart.CFrame)
+                    clonePart.CFrame = targetCFrame * CFrame.new(relative.Position * scaleVector) * relative.Rotation
+                end
+            end
+        end
+
+        local function update()
+            if not toggle.Value then cleanupVisuals(); return end
+            local character = player and player.Character
+            local root = character and character:FindFirstChild('HumanoidRootPart')
+            if not root then cleanupVisuals(); return end
+            if not modeActive() then
+                cleanupVisuals()
+                return
+            end
+
+            if not billboard or not billboard.Parent then
+                billboard = Instance.new('BillboardGui')
+                billboard.Name = 'MUESelfESPYou'
+                billboard.Size = UDim2.fromOffset(360, 120)
+                billboard.StudsOffset = Vector3.new(0, 4, 0)
+                billboard.AlwaysOnTop = true
+                billboard.LightInfluence = 0
+                local label = Instance.new('TextLabel')
+                label.Name = 'YouLabel'
+                label.BackgroundTransparency = 1
+                label.Size = UDim2.fromScale(1, 1)
+                label.Font = Enum.Font.Fantasy
+                label.Text = 'YOU'
+                label.TextSize = 64
+                label.TextStrokeColor3 = Color3.fromRGB(8, 12, 20)
+                label.TextStrokeTransparency = 0.1
+                label.TextXAlignment = Enum.TextXAlignment.Center
+                label.TextYAlignment = Enum.TextYAlignment.Center
+                label.Parent = billboard
+                local playerGui = player:FindFirstChildOfClass('PlayerGui')
+                billboard.Parent = playerGui or workspace
+            end
+            if not anchor or not anchor.Parent then
+                anchor = Instance.new('Part')
+                anchor.Name = 'MUESelfESPAnchor'
+                anchor.Size = Vector3.new(0.2, 0.2, 0.2)
+                anchor.Transparency = 1
+                anchor.Anchored = true
+                anchor.CanCollide = false
+                anchor.CanQuery = false
+                anchor.CanTouch = false
+                anchor.Parent = workspace
+            end
+
+            local targetCFrame = root.CFrame
+            local bridge = rawget(env, '__UE_RAGEBOT_BACKGROUND_BRIDGE')
+            if type(bridge) == 'table' and type(bridge.get_background) == 'function' then
+                local ok, value = pcall(bridge.get_background)
+                if ok and typeof(value) == 'CFrame' then targetCFrame = value end
+            end
+            anchor.CFrame = targetCFrame + Vector3.new(0, 1, 0)
+            billboard.Adornee = anchor
+            billboard.Enabled = true
+            local label = billboard:FindFirstChild('YouLabel')
+            local color = selectedColor()
+            if label then
+                label.Text = 'YOU'
+                label.TextColor3 = color
+                label.TextSize = math.clamp(tonumber(textSize.Value) or 64, 16, 100)
+                local alpha = math.clamp((tonumber(textTransparency.Value) or 0) / 100, 0, 1)
+                label.TextTransparency = alpha
+                label.TextStrokeTransparency = math.clamp(0.1 + alpha * 0.85, 0.1, 1)
+            end
+
+            if avatarToggle.Value == true then
+                updateAvatar(targetCFrame, character, color)
+            else
+                destroyAvatar()
+            end
+        end
+
+        local function setEnabled(enabled)
+            if enabled then
+                if not connection then
+                    connection = runService.Heartbeat:Connect(function()
+                        local now = os.clock()
+                        if now - lastUpdate < 0.04 then return end
+                        lastUpdate = now
+                        pcall(update)
+                    end)
+                end
+                pcall(update)
+            else
+                if connection then connection:Disconnect(); connection = nil end
+                cleanupVisuals()
+            end
+        end
+
+        toggle:OnChanged(setEnabled)
+        avatarToggle:OnChanged(function(value)
+            if value then pcall(update) else destroyAvatar() end
+        end)
+        textTransparency:OnChanged(function() pcall(update) end)
+        textSize:OnChanged(function() pcall(update) end)
+        avatarTransparency:OnChanged(function() pcall(update) end)
+        avatarSize:OnChanged(function() pcall(update) end)
+        syncToggle:OnChanged(function() pcall(update) end)
+        if toggle.Value == true then setEnabled(true) end
+
+        local library = rawget(env, 'Library')
+        if type(library) == 'table' and typeof(library.ScreenGui) == 'Instance' then
+            destroyConnection = library.ScreenGui.Destroying:Connect(function()
+                pcall(setEnabled, false)
+                if destroyConnection then destroyConnection:Disconnect(); destroyConnection = nil end
+            end)
+        end
+        rawset(env, '__MUE_SELF_ESP_INSTALLED', true)
+        rawset(env, '__MUE_SELF_ESP_TEARDOWN', function()
+            pcall(setEnabled, false)
+            if destroyConnection then destroyConnection:Disconnect(); destroyConnection = nil end
+            rawset(env, '__MUE_SELF_ESP_INSTALLED', nil)
+        end)
+        return true
+    end
+
+    task.defer(function()
+        for _ = 1, 40 do
+            local ok, installed = pcall(installMueSelfEsp)
+            if ok and installed then return end
+            task.wait(0.25)
+        end
+        warn('[MUE Self ESP] ESP Options tabbox was not available; controls were not added.')
+    end)
+end
 
 return result
