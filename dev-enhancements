@@ -1,76 +1,56 @@
 --!nocheck
 -- ============================================================
--- Maskshard Bypass v6.2 (Heartbeat Safe)
--- Does NOT cut connections, does NOT destroy scripts.
--- Only blocks the ban report and local kicks.
+-- Maskshard Bypass v6.6 (Instant Execution)
 -- ============================================================
 
 local env = (type(getgenv) == "function") and getgenv() or _G
-if not rawget(env, "\0MSACv62") then
-    rawset(env, "\0MSACv62", true)
+if not rawget(env, "\0MSACv66") then
+    rawset(env, "\0MSACv66", true)
 
     local lp = game.Players.LocalPlayer
-    local rep = game:GetService("ReplicatedStorage")
-    local cc = (type(checkcaller) == "function") and checkcaller or function() return true end
-    local nc = (type(newcclosure) == "function") and newcclosure or function(f) return f end
 
-    -- 1. Kill the reporter function via rawset (doesn't break the script)
-    pcall(function()
-        local token = 0
-        for d in tostring(game.JobId or ""):gmatch("%d") do
-            token = (token * 31 + (d:byte() - 48)) % 32 + 1
-        end
-        local genv = (type(getrenv) == "function") and getrenv() or nil
-        if genv then
-            local sr = rawget(rawget(genv, "shared") or {}, "r")
-            if type(sr) == "table" then
-                local noop = nc(function() return nil end)
-                for i = 1, 32 do
-                    if type(rawget(sr, i)) == "function" then
-                        rawset(sr, i, noop)
+    -- 1. Instantly kill the reporter functions (No hooks, No delays)
+    local function kill_reporter()
+        pcall(function()
+            local token = 0
+            for d in tostring(game.JobId or ""):gmatch("%d") do
+                token = (token * 31 + (d:byte() - 48)) % 32 + 1
+            end
+            local genv = (type(getrenv) == "function") and getrenv() or nil
+            if genv then
+                local shared_t = rawget(genv, "shared")
+                if type(shared_t) == "table" then
+                    local sr = rawget(shared_t, "r")
+                    if type(sr) == "table" then
+                        local noop = function() return nil end
+                        for i = 1, 32 do
+                            if type(rawget(sr, i)) == "function" then
+                                rawset(sr, i, noop)
+                            end
+                        end
                     end
                 end
             end
-        end
-    end)
-
-    -- 2. Find the AC remote to block its reports
-    local acRemote = nil
-    local folder = rep:FindFirstChild("Remotes")
-    if folder then
-        for _, v in ipairs(folder:GetDescendants()) do
-            if v:IsA("RemoteEvent") then
-                local n = v.Name:lower()
-                if n == "remoteevent" or n:find("cheat") or n:find("anti") or n:find("security") then
-                    acRemote = v
-                    break
-                end
-            end
-        end
-    end
-
-    -- 3. Hook Namecall to block ONLY the kick and the ban report
-    if type(hookmetamethod) == "function" then
-        pcall(function()
-            local oldNc
-            oldNc = hookmetamethod(game, "__namecall", nc(function(self, ...)
-                if cc() then return oldNc(self, ...) end
-                local m = getnamecallmethod()
-
-                -- Block local kick
-                if m == "Kick" and self == lp then return nil end
-                
-                -- Block AC remote from sending ban reports to the server
-                if (m == "FireServer" or m == "InvokeServer") and acRemote and self == acRemote then
-                    return nil
-                end
-
-                return oldNc(self, ...)
-            end))
         end)
     end
 
-    print("[MSAC v6.2] Loaded — Heartbeat safe")
+    kill_reporter()
+
+    -- 2. Watchdog (catches the AC if it tries to rebuild it)
+    task.spawn(function()
+        while true do
+            task.wait(1.5)
+            kill_reporter()
+        end
+    end)
+
+    -- 3. Pre-place ClientAlert in LocalPlayer
+    local fakeAlert = Instance.new("RemoteEvent")
+    fakeAlert.Name = "ClientAlert"
+    fakeAlert.OnClientEvent:Connect(function() end)
+    pcall(function() fakeAlert.Parent = lp end)
+
+    print("[MSAC v6.6] Loaded — Instant Zero-Hook Bypass")
 end
 -- MUE stable memory-only build: diagnostic instrumentation removed.
 if game.GameId ~= 6035872082 then
