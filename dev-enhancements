@@ -139,21 +139,56 @@ end
 local __mue_silent_startup = __mue_autoexec_launch and __mue_silent_preference
 SILENT = __mue_silent_startup
 rawset(sharedEnv, 'SILENT', __mue_silent_startup)
+local __mue_runtime_job = tostring(game.PlaceId) .. ':' .. tostring(game.JobId)
+local __mue_build_id = 'v17-fantasy-dragon-v7-upgrade'
 local previous = rawget(sharedEnv, '繧ｨ繧､繝励繝ｫ繝輔?繝ｫ縺翫縺ｧ縺ｨ縺?縺悶縺ｾ縺')
 
-if type(previous) == 'table' and (previous.status == 'starting' or previous.status == 'entry_returned') then
+-- Reuse only this build's live instance in the same server session. An old
+-- control object from a prior JobId must not block the next AutoLoad boot.
+local sameSessionBuild = type(previous) == 'table'
+    and previous.build == __mue_build_id
+    and previous.jobKey == __mue_runtime_job
+if sameSessionBuild and (previous.status == 'starting' or previous.status == 'entry_returned') then
     if previous.status == 'starting' and os.clock() - (previous.started or 0) > 45 then
-        -- Retry stale initialization silently.
+        -- A stale initialization can be retired and safely retried.
     else
         return previous
     end
 end
-if rawget(sharedEnv, 'UE_LOADED') == true and type(previous) == 'table' and previous.status ~= 'error' then
+if sameSessionBuild and rawget(sharedEnv, 'UE_LOADED') == true and previous.status ~= 'error' then
     return previous
 end
 
+-- Retire the prior runtime before constructing a new one. The add-on pack has
+-- explicit restoration/disconnect callbacks; failing to run them lets old
+-- Heartbeat/PreSimulation listeners survive across repeated teleports.
+if type(previous) == 'table' then
+    previous.stopped = true
+    previous.status = 'unloaded'
+    if type(previous.cleanup) == 'function' then pcall(previous.cleanup) end
+end
+local staleAddonTeardown = rawget(sharedEnv, '__UE_ADDON_TEARDOWN')
+if type(staleAddonTeardown) == 'function' then pcall(staleAddonTeardown) end
+rawset(sharedEnv, '__UE_ADDON_TEARDOWN', nil)
+local staleSelfEspTeardown = rawget(sharedEnv, '__MUE_SELF_ESP_TEARDOWN')
+if type(staleSelfEspTeardown) == 'function' then pcall(staleSelfEspTeardown) end
+rawset(sharedEnv, '__MUE_SELF_ESP_TEARDOWN', nil)
+local staleLibrary = rawget(sharedEnv, 'Library')
+if type(staleLibrary) == 'table' then
+    if type(staleLibrary.Unload) == 'function' then
+        pcall(staleLibrary.Unload, staleLibrary)
+    end
+    local staleGui = staleLibrary.ScreenGui
+    if typeof(staleGui) == 'Instance' then pcall(staleGui.Destroy, staleGui) end
+end
+sharedEnv.Library = nil
+sharedEnv.Options = nil
+sharedEnv.Toggles = nil
+sharedEnv.UE_LOADED = nil
+
 local control = {
-    build = 'v8-loadstring-autoload',
+    build = __mue_build_id,
+    jobKey = __mue_runtime_job,
     status = 'starting',
     started = os.clock(),
     error = nil,
@@ -163,6 +198,7 @@ local control = {
 }
 
 rawset(sharedEnv, '__UE_SCRIPT_BUILD', control.build)
+rawset(sharedEnv, '__UE_SCRIPT_JOB', control.jobKey)
 sharedEnv['繧ｨ繧､繝励繝ｫ繝輔?繝ｫ縺翫縺ｧ縺ｨ縺?縺悶縺ｾ縺'] = control
 
 local previousLoaded = rawget(sharedEnv, 'UE_LOADED')
@@ -174,6 +210,14 @@ local budgets = setmetatable({}, {
 })
 local schedulerFrame = 0
 local heartbeatConnection
+
+control.cleanup = function()
+    control.stopped = true
+    if heartbeatConnection then
+        pcall(function() heartbeatConnection:Disconnect() end)
+        heartbeatConnection = nil
+    end
+end
 
 local function __mue_stop(reason)
     if control.stopped then return false end
@@ -310,22 +354,36 @@ local function runApplication()
     control.elapsed = os.clock() - control.started
 
     local applicationLibrary = rawget(sharedEnv, 'Library')
+    control.library = applicationLibrary
 
     if type(applicationLibrary) == 'table' and applicationLibrary ~= previousLibrary and typeof(applicationLibrary.ScreenGui) == 'Instance' then
         applicationLibrary.ScreenGui.Destroying:Connect(function()
-            -- A replaced/stale UI must not cancel the live VM's other threads.
+            -- Ignore destruction from an older UI if a newer build has replaced it.
             if rawget(sharedEnv, 'Library') ~= applicationLibrary then
                 return
             end
+
+            -- Disconnect feature workers and restore transient state before the
+            -- old VM is marked stopped. This prevents listeners piling up across
+            -- repeated autoexec/teleport cycles.
+            local addonTeardown = rawget(sharedEnv, '__UE_ADDON_TEARDOWN')
+            if type(addonTeardown) == 'function' then pcall(addonTeardown) end
+            rawset(sharedEnv, '__UE_ADDON_TEARDOWN', nil)
+            local selfEspTeardown = rawget(sharedEnv, '__MUE_SELF_ESP_TEARDOWN')
+            if type(selfEspTeardown) == 'function' then pcall(selfEspTeardown) end
+            rawset(sharedEnv, '__MUE_SELF_ESP_TEARDOWN', nil)
+            if type(applicationLibrary.Unload) == 'function' then
+                pcall(applicationLibrary.Unload, applicationLibrary)
+            end
+
             __mue_stop('active ScreenGui.Destroying')
             control.status = 'unloaded'
-
             if heartbeatConnection then
-                heartbeatConnection:Disconnect()
+                pcall(function() heartbeatConnection:Disconnect() end)
+                heartbeatConnection = nil
             end
 
             sharedEnv.UE_LOADED = previousLoaded
-
             if rawget(sharedEnv, 'Library') == applicationLibrary then
                 sharedEnv.Library = previousLibrary
                 sharedEnv.Options = previousOptions
@@ -2896,8 +2954,9 @@ function Native.slider(captures)
 
     return function()
         function slider:UpdateColors()
-            -- Do not restore the original static accent; the rainbow controller owns this fill.
-            capture03.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+            -- Keep the slider fill bound to the live UI accent so Rainbow UI and UI Wave
+            -- animate it consistently with the rest of the interface.
+            capture03.BackgroundColor3 = capture07.AccentColor
             capture03.BorderColor3 = capture07.OutlineColor
         end
         function slider:Display()
@@ -494570,7 +494629,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         destroyCameraProxy()
                         pcall(runService.UnbindFromRenderStep, runService, nebulaCameraLockName)
                     end)
-                    local function shieldBegin(root)
+                    local function shieldBegin(root, preserveMovement, humanoid, deltaTime)
                         if not root or not root.Parent then return end
                         local mapCFrame = root.CFrame
                         ensureCameraProxy(mapCFrame)
@@ -494578,7 +494637,13 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             shield.saved = {
                                 root = root, cf = mapCFrame,
                                 lv = root.AssemblyLinearVelocity, av = root.AssemblyAngularVelocity,
+                                preserveMovement = preserveMovement == true,
+                                humanoid = humanoid, deltaTime = deltaTime,
                             }
+                        elseif preserveMovement == true then
+                            shield.saved.preserveMovement = true
+                            shield.saved.humanoid = humanoid or shield.saved.humanoid
+                            shield.saved.deltaTime = deltaTime or shield.saved.deltaTime
                         end
                     end
                     local shieldName = 'UE_CamShield_' .. tostring(math.random(1, 1e9))
@@ -494587,14 +494652,92 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         if saved then
                             shield.saved = nil
                             if saved.root and saved.root.Parent then
+                                local liveCFrame, liveLinearVelocity, liveAngularVelocity
                                 pcall(function()
-                                    local sharedEnv = (type(getgenv) == 'function' and getgenv()) or _G
-                                    rawset(sharedEnv, '__DK_REAL_BODY_CFRAME', saved.root.CFrame)
+                                    liveCFrame = saved.root.CFrame
+                                    liveLinearVelocity = saved.root.AssemblyLinearVelocity
+                                    liveAngularVelocity = saved.root.AssemblyAngularVelocity
                                 end)
                                 pcall(function()
-                                    saved.root.CFrame = saved.cf
-                                    saved.root.AssemblyLinearVelocity = saved.lv
-                                    saved.root.AssemblyAngularVelocity = saved.av
+                                    local sharedEnv = (type(getgenv) == 'function' and getgenv()) or _G
+                                    rawset(sharedEnv, '__DK_REAL_BODY_CFRAME', liveCFrame or saved.cf)
+                                end)
+                                pcall(function()
+                                    local restoreCFrame = saved.cf
+                                    local restoreLinearVelocity = saved.lv
+                                    local restoreAngularVelocity = saved.av
+
+                                    -- God Mode used to restore the exact pre-physics CFrame
+                                    -- and velocity every frame, discarding walking and jump
+                                    -- displacement. Reapply the expected local movement while
+                                    -- rejecting a temporary background/void transform.
+                                    if saved.preserveMovement then
+                                        local dt = math.clamp(tonumber(saved.deltaTime) or (1 / 60), 0, 0.1)
+                                        local humanoid = saved.humanoid
+                                        local moveDirection = Vector3.zero
+                                        local walkSpeed = 16
+                                        if humanoid and humanoid.Parent then
+                                            pcall(function()
+                                                moveDirection = humanoid.MoveDirection
+                                                walkSpeed = math.max(0, tonumber(humanoid.WalkSpeed) or 16)
+                                            end)
+                                        end
+                                        local horizontalDirection = Vector3.new(moveDirection.X, 0, moveDirection.Z)
+                                        if horizontalDirection.Magnitude > 1 then
+                                            horizontalDirection = horizontalDirection.Unit
+                                        end
+                                        local expectedHorizontal = horizontalDirection * walkSpeed * dt
+
+                                        local startYVelocity = typeof(saved.lv) == 'Vector3' and saved.lv.Y or 0
+                                        local endYVelocity = typeof(liveLinearVelocity) == 'Vector3'
+                                            and liveLinearVelocity.Y or startYVelocity
+                                        if endYVelocity ~= endYVelocity or math.abs(endYVelocity) > 1000 then
+                                            endYVelocity = startYVelocity
+                                        end
+                                        local expectedY = math.clamp((startYVelocity + endYVelocity) * 0.5 * dt, -10, 10)
+                                        local expectedDelta = expectedHorizontal + Vector3.new(0, expectedY, 0)
+
+                                        local useLiveStep = false
+                                        if typeof(liveCFrame) == 'CFrame' then
+                                            local liveDelta = liveCFrame.Position - saved.cf.Position
+                                            local horizontalDelta = Vector3.new(liveDelta.X, 0, liveDelta.Z)
+                                            local horizontalError = (horizontalDelta - expectedHorizontal).Magnitude
+                                            local verticalError = math.abs(liveDelta.Y - expectedY)
+                                            local horizontalTolerance = math.max(2.5, walkSpeed * dt * 0.75 + 1)
+                                            local verticalTolerance = math.max(1.5, math.abs(expectedY) * 0.5 + 1)
+                                            useLiveStep = horizontalError <= horizontalTolerance
+                                                and verticalError <= verticalTolerance
+                                        end
+
+                                        if useLiveStep then
+                                            restoreCFrame = liveCFrame
+                                        else
+                                            restoreCFrame = CFrame.new(saved.cf.Position + expectedDelta) * saved.cf.Rotation
+                                        end
+
+                                        if typeof(liveLinearVelocity) == 'Vector3'
+                                            and liveLinearVelocity.X == liveLinearVelocity.X
+                                            and liveLinearVelocity.Y == liveLinearVelocity.Y
+                                            and liveLinearVelocity.Z == liveLinearVelocity.Z
+                                            and math.abs(liveLinearVelocity.X) < 1000
+                                            and math.abs(liveLinearVelocity.Y) < 1000
+                                            and math.abs(liveLinearVelocity.Z) < 1000 then
+                                            restoreLinearVelocity = liveLinearVelocity
+                                        end
+                                        if typeof(liveAngularVelocity) == 'Vector3'
+                                            and liveAngularVelocity.X == liveAngularVelocity.X
+                                            and liveAngularVelocity.Y == liveAngularVelocity.Y
+                                            and liveAngularVelocity.Z == liveAngularVelocity.Z
+                                            and math.abs(liveAngularVelocity.X) < 1000
+                                            and math.abs(liveAngularVelocity.Y) < 1000
+                                            and math.abs(liveAngularVelocity.Z) < 1000 then
+                                            restoreAngularVelocity = liveAngularVelocity
+                                        end
+                                    end
+
+                                    saved.root.CFrame = restoreCFrame
+                                    saved.root.AssemblyLinearVelocity = restoreLinearVelocity
+                                    saved.root.AssemblyAngularVelocity = restoreAngularVelocity
                                 end)
                             end
                         end
@@ -496023,7 +496166,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
 
                             local character = root.Parent
                             local useUndergroundMovement = underground and not godMode and not baiting
-                            if godMode or underground then shieldBegin(root) end
+                            if godMode or underground then shieldBegin(root, godMode == true, hum, deltaTime) end
                             local baseCFrame = getClientCFrame(root)
 
                             -- On exit (or when God Mode/Baiting takes priority), hand back to
@@ -496753,6 +496896,2300 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         return fetchControl('Options', idx, box:AddSlider(idx, info))
                     end
                     local function addDropdown(box, idx, info) return fetchControl('Options', idx, box:AddDropdown(idx, info)) end
+
+-- Remove an orphaned local dragon from an earlier script execution before installing this module.
+                    pcall(function()
+                        local oldDragon = rawget(genv, '__MUE_FANTASY_DRAGON_MODEL')
+                        if typeof(oldDragon) == 'Instance' then
+                            oldDragon:Destroy()
+                        end
+                        rawset(genv, '__MUE_FANTASY_DRAGON_MODEL', nil)
+                    end)
+
+                    -- Fantasy Dragon v7 (local-only, client side)
+                    -- v7 upgrades:
+                    --   * New default "Inferno" theme: faceted crimson armor, olive scaled limbs/belly, yellow throat, gold talons
+                    --   * Per-facet color variation across the whole hull (crystalline armor look), raised keel fins along the back
+                    --   * Crown of spikes on the head, chin spikes, richer jaw/throat coloring
+                    --   * Smooth walk acceleration, turn-aware speed, pause/idle behaviour, idle roars (wings flare, head rears, jaw opens)
+                    --   * Faster, more powerful wing beats (fast downstroke / slower recovery), travelling spine wave, tail whip on flap
+                    --   * Landing flare with braking wing beats, takeoff launch, dust puffs on footfalls / landings / takeoffs
+                    local dragonSetupOk, dragonSetupError = pcall(function()
+                        local dragonBox = deTabs.character:AddRightGroupbox('Fantasy Dragon')
+
+                        local V3, CF, CFA = Vector3.new, CFrame.new, CFrame.Angles
+                        local UP = Vector3.yAxis
+                        local sin, cos, sqrt, abs, clamp, pi = math.sin, math.cos, math.sqrt, math.abs, math.clamp, math.pi
+                        local exp, atan2, max, min = math.exp, math.atan2, math.max, math.min
+                        local MAT = Enum.Material
+                        local rgb = Color3.fromRGB
+                        local WHITE, BLACK = Color3.new(1, 1, 1), Color3.new(0, 0, 0)
+
+                        ----------------------------------------------------------------------
+                        -- Proportions & Spine Stations (Dragon space: -Z forward, +Y up, +X right)
+                        ----------------------------------------------------------------------
+                        -- Head hull stations (snout tip -> occiput): { z, y, rx, ryTop, ryBot }
+                        local HEAD_STATIONS = {
+                            { -12.8, -0.30, 0.90, 0.70, 0.45 }, -- 1: snout tip
+                            { -11.1, -0.20, 1.42, 1.12, 0.68 }, -- 2: nostrils
+                            {  -8.2,  0.00, 1.95, 1.55, 0.90 }, -- 3: mid-snout
+                            {  -5.0,  0.35, 2.55, 2.15, 1.20 }, -- 4: brow / eye sockets
+                            {  -2.2,  0.45, 2.80, 2.25, 1.50 }, -- 5: cranium
+                            {   0.2,  0.20, 2.35, 1.95, 1.60 }, -- 6: occiput / skull base
+                        }
+
+                        -- Lower jaw hull stations (hinge -> chin tip): { z, y, rx, ryTop, ryBot }
+                        local JAW_STATIONS = {
+                            {  -1.0, -1.40, 1.85, 0.58, 0.90 },
+                            {  -4.6, -1.70, 1.62, 0.50, 0.82 },
+                            {  -8.4, -1.90, 1.32, 0.44, 0.72 },
+                            { -11.7, -2.00, 0.88, 0.36, 0.56 },
+                        }
+
+                        -- Thick muscular S-curved neck
+                        local NECK_N, NECK_SEG = 8, 3.2
+                        local NECK_PITCH = { 0.36, 0.58, 0.74, 0.72, 0.52, 0.28, 0.08, -0.04 }
+                        local NECK_BASE = V3(0, 0.8, -8.6)
+
+                        -- Broad, muscular, predatory quadruped torso (chest -> sacrum)
+                        local TORSO_STATIONS = {
+                            { -8.2, 4.4, 4.0, 3.7 }, -- broad pectoral chest
+                            { -5.4, 5.7, 5.1, 4.5 }, -- heavy muscular shoulders
+                            { -2.4, 5.4, 4.9, 4.4 }, -- deep armored ribcage
+                            {  0.8, 4.5, 4.1, 3.8 }, -- tucked waist
+                            {  4.0, 4.1, 3.8, 3.3 }, -- lumbar
+                            {  7.2, 4.9, 4.4, 3.5 }, -- heavy muscular haunches
+                            { 10.0, 3.3, 3.1, 2.6 }, -- sacrum / tail root
+                        }
+
+                        local TAIL_N, TAIL_SEG = 14, 3.6
+                        local WING_PHI = { -0.10, 0.30, 0.74, 1.16 }
+                        local WING_LEN = { 26, 32, 30, 23 }
+                        local JAW_HINGE = V3(0, -1.35, -0.8)
+
+                        -- Low, crouched predatory stance (paw soles sit at Y = -7.4 in dragon space)
+                        local STAND_HEIGHT = 7.4
+                        local GAIT_STRIDE, GAIT_LIFT = 7.8, 2.5
+                        local LEGS = {
+                            {
+                                hip = V3(4.6, -1.2, -5.8), foot = V3(4.5, -7.4, -8.4),
+                                l1 = 4.6, l2 = 4.6, l3 = 2.2,
+                                pole = V3(0.55, 0.15, 1.0), hockBack = 0.24,
+                                r1 = 1.75, r2 = 1.18, r3 = 0.80, r4 = 0.70,
+                                swing = V3(0.45, 2.8, 3.6),
+                            },
+                            {
+                                hip = V3(4.4, -0.8, 7.2), foot = V3(4.3, -7.4, 10.6),
+                                l1 = 5.1, l2 = 5.1, l3 = 2.9,
+                                pole = V3(0.45, 0.25, -1.0), hockBack = 0.62,
+                                r1 = 2.15, r2 = 1.38, r3 = 0.86, r4 = 0.74,
+                                swing = V3(0.35, 2.4, 4.2),
+                            },
+                        }
+
+                        ----------------------------------------------------------------------
+                        -- Themes
+                        -- Optional fields: throat (chin/neck underside), limb (lower legs), claw (talons), dust
+                        ----------------------------------------------------------------------
+                        local THEMES = {
+                            Inferno = {
+                                body = rgb(150, 24, 22), plate = rgb(200, 42, 34), trim = rgb(244, 128, 52),
+                                belly = rgb(128, 132, 98), throat = rgb(222, 182, 70), limb = rgb(112, 120, 92),
+                                membrane = rgb(190, 66, 22), edge = rgb(255, 168, 52),
+                                bone = rgb(214, 112, 36), horn = rgb(238, 210, 150), claw = rgb(255, 210, 46),
+                                glow = rgb(255, 122, 40), eye = rgb(255, 234, 96),
+                                fireA = rgb(255, 238, 160), fireB = rgb(255, 96, 24),
+                            },
+                            Void = {
+                                body = rgb(26, 20, 40), plate = rgb(46, 36, 68), trim = rgb(124, 96, 166),
+                                belly = rgb(112, 92, 138), membrane = rgb(58, 28, 96), edge = rgb(132, 68, 204),
+                                bone = rgb(34, 26, 52), horn = rgb(214, 204, 224), glow = rgb(176, 98, 255),
+                                eye = rgb(255, 155, 255), fireA = rgb(242, 194, 255), fireB = rgb(155, 74, 255),
+                            },
+                            Ember = {
+                                body = rgb(44, 18, 14), plate = rgb(76, 30, 22), trim = rgb(196, 112, 68),
+                                belly = rgb(168, 106, 62), membrane = rgb(112, 32, 20), edge = rgb(224, 86, 34),
+                                bone = rgb(54, 24, 18), horn = rgb(232, 214, 180), glow = rgb(255, 126, 42),
+                                eye = rgb(255, 206, 84), fireA = rgb(255, 230, 146), fireB = rgb(255, 98, 26),
+                            },
+                            Frost = {
+                                body = rgb(42, 62, 86), plate = rgb(70, 98, 128), trim = rgb(168, 206, 232),
+                                belly = rgb(182, 212, 232), membrane = rgb(82, 132, 184), edge = rgb(176, 226, 255),
+                                bone = rgb(56, 78, 106), horn = rgb(230, 244, 255), glow = rgb(114, 214, 255),
+                                eye = rgb(196, 248, 255), fireA = rgb(238, 252, 255), fireB = rgb(94, 194, 255),
+                            },
+                            Toxic = {
+                                body = rgb(20, 44, 30), plate = rgb(36, 74, 48), trim = rgb(118, 176, 96),
+                                belly = rgb(128, 162, 90), membrane = rgb(32, 84, 48), edge = rgb(102, 210, 74),
+                                bone = rgb(26, 52, 36), horn = rgb(220, 220, 176), glow = rgb(134, 255, 94),
+                                eye = rgb(224, 255, 94), fireA = rgb(234, 255, 154), fireB = rgb(84, 224, 64),
+                            },
+                            Gold = {
+                                body = rgb(72, 48, 20), plate = rgb(112, 78, 32), trim = rgb(232, 194, 114),
+                                belly = rgb(224, 186, 106), membrane = rgb(136, 80, 24), edge = rgb(255, 206, 94),
+                                bone = rgb(82, 56, 24), horn = rgb(244, 230, 194), glow = rgb(255, 194, 74),
+                                eye = rgb(255, 248, 166), fireA = rgb(255, 248, 194), fireB = rgb(255, 174, 42),
+                            },
+                            Crimson = {
+                                body = rgb(128, 20, 18), plate = rgb(164, 28, 24), trim = rgb(236, 178, 128),
+                                belly = rgb(206, 166, 96), membrane = rgb(146, 30, 18), edge = rgb(226, 112, 38),
+                                bone = rgb(138, 64, 26), horn = rgb(238, 218, 148), glow = rgb(255, 140, 40),
+                                eye = rgb(255, 210, 70), fireA = rgb(255, 234, 140), fireB = rgb(255, 92, 22),
+                            },
+                        }
+                        local THEME_NAMES = { 'Inferno', 'Void', 'Ember', 'Frost', 'Toxic', 'Gold', 'Crimson' }
+
+                        ----------------------------------------------------------------------
+                        -- State & Math Helpers
+                        ----------------------------------------------------------------------
+                        local cfg = {
+                            enabled = false, range = 165, height = 95, speed = 68,
+                            scale = 0.8, glow = 0.45, breath = true, roar = true, theme = 'Inferno', groundMode = true,
+                        }
+                        local dragonPlayer = players.LocalPlayer
+                        local model, connection, rig, fl
+                        local rebuildToken, warned = 0, false
+
+                        local function damp(a, b, lambda, dt)
+                            return a + (b - a) * (1 - exp(-lambda * dt))
+                        end
+
+                        -- Smoothstep easing for realistic limb acceleration & deceleration
+                        local function smoothstep(t)
+                            t = clamp(t, 0, 1)
+                            return t * t * (3 - 2 * t)
+                        end
+
+                        -- Deterministic hash noise (0..1) used for per-facet color variation
+                        local function hash01(a, b)
+                            local x = sin(a * 12.9898 + b * 78.233) * 43758.5453
+                            return x - math.floor(x)
+                        end
+
+                        -- Crystalline facet tint: some plates catch light, some sit in shadow
+                        local function facet(col, a, b, amt)
+                            local h = hash01(a, b)
+                            if h > 0.5 then
+                                return col:Lerp(WHITE, (h - 0.5) * 2 * amt)
+                            end
+                            return col:Lerp(BLACK, (0.5 - h) * 2 * amt * 1.1)
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- Mesh & Skin Geometry Builders
+                        ----------------------------------------------------------------------
+                        local function newPart(class, name, size, color, material, transparency, shadow)
+                            local part = Instance.new(class)
+                            part.Name = name
+                            part.Size = size
+                            part.Color = color
+                            part.Material = material or MAT.Pebble
+                            part.Transparency = transparency or 0
+                            part.Anchored = true
+                            part.CanCollide = false
+                            part.CanTouch = false
+                            part.CanQuery = false
+                            part.CastShadow = shadow == true
+                            part.Massless = true
+                            part.Parent = model
+                            return part
+                        end
+
+                        local function reg(part)
+                            rig.n = rig.n + 1
+                            rig.parts[rig.n] = part
+                            rig.cfs[rig.n] = part.CFrame
+                            return rig.n
+                        end
+
+                        local function addStatic(part, rel)
+                            rig.static[#rig.static + 1] = { i = reg(part), rel = rel }
+                        end
+
+                        local function addGlow(part, min, gain)
+                            rig.glow[#rig.glow + 1] = { part = part, min = min, gain = gain }
+                        end
+
+                        local function addTrail(part, size, lifetime)
+                            local a0, a1 = Instance.new('Attachment'), Instance.new('Attachment')
+                            a0.Position = V3(0, size, 0)
+                            a1.Position = V3(0, -size, 0)
+                            a0.Parent = part
+                            a1.Parent = part
+                            local trail = Instance.new('Trail')
+                            trail.Attachment0 = a0
+                            trail.Attachment1 = a1
+                            trail.Lifetime = lifetime
+                            trail.MinLength = 0.05
+                            trail.FaceCamera = true
+                            trail.LightEmission = 0.5
+                            trail.Color = ColorSequence.new(rig.C.glow, rig.C.edge)
+                            trail.Transparency = NumberSequence.new({
+                                NumberSequenceKeypoint.new(0, 0.5), NumberSequenceKeypoint.new(1, 1),
+                            })
+                            trail.Parent = part
+                            rig.trails[#rig.trails + 1] = trail
+                        end
+
+                        local function newTri(color, transparency, material, thickness, shadow)
+                            local thick = thickness or 0.08
+                            local mat = material or MAT.SmoothPlastic
+                            local t = {}
+                            t.p1 = newPart('WedgePart', 'SkinTri', V3(thick, 1, 1), color, mat, transparency, shadow)
+                            t.p2 = newPart('WedgePart', 'SkinTri', V3(thick, 1, 1), color, mat, transparency, shadow)
+                            t.i1, t.i2 = reg(t.p1), reg(t.p2)
+                            t.s1, t.s2 = t.p1.Size, t.p2.Size
+                            t.thick = thick
+                            return t
+                        end
+
+                        local function setTri(t, a, b, c)
+                            local ab, ac, bc = b - a, c - a, c - b
+                            local abd, acd, bcd = ab:Dot(ab), ac:Dot(ac), bc:Dot(bc)
+                            if abd > acd and abd > bcd then
+                                c, a = a, c
+                            elseif acd > bcd and acd > abd then
+                                a, b = b, a
+                            end
+                            ab, ac, bc = b - a, c - a, c - b
+                            local cross = ac:Cross(ab)
+                            if cross.Magnitude < 1e-4 or bc.Magnitude < 1e-4 then return end
+                            local right = cross.Unit
+                            local upv = bc:Cross(right)
+                            if upv.Magnitude < 1e-4 then return end
+                            upv = upv.Unit
+                            local back = bc.Unit
+                            local height = max(abs(ab:Dot(upv)), 0.05)
+                            local th = t.thick
+                            local z1 = V3(th, height, max(abs(ab:Dot(back)), 0.05))
+                            local z2 = V3(th, height, max(abs(ac:Dot(back)), 0.05))
+                            if (z1 - t.s1).Magnitude > 0.05 then t.p1.Size = z1; t.s1 = z1 end
+                            if (z2 - t.s2).Magnitude > 0.05 then t.p2.Size = z2; t.s2 = z2 end
+                            rig.cfs[t.i1] = CFrame.fromMatrix((a + b) * 0.5, right, upv, back)
+                            rig.cfs[t.i2] = CFrame.fromMatrix((a + c) * 0.5, -right, upv, -back)
+                        end
+
+                        local function newQuad(color, material, thickness, shadow)
+                            return {
+                                t1 = newTri(color, 0, material, thickness, shadow),
+                                t2 = newTri(color, 0, material, thickness, shadow),
+                            }
+                        end
+
+                        local function setQuad(q, v00, v10, v11, v01)
+                            setTri(q.t1, v00, v10, v11)
+                            setTri(q.t2, v00, v11, v01)
+                        end
+
+                        -- 4-sided tapered limb / bone / horn frustum
+                        local function newTapered(color, material, thickness, shadow)
+                            return {
+                                newQuad(color, material, thickness, shadow),
+                                newQuad(color, material, thickness, shadow),
+                                newQuad(color, material, thickness, shadow),
+                                newQuad(color, material, thickness, shadow),
+                            }
+                        end
+
+                        local function placeTapered(seg, a, b, r0, r1, upHint)
+                            local diff = b - a
+                            local len = diff.Magnitude
+                            if len < 0.03 then return end
+                            local fwd = diff / len
+                            local ref = upHint or UP
+                            if abs(fwd:Dot(ref)) > 0.96 then ref = Vector3.xAxis end
+                            local right = fwd:Cross(ref).Unit
+                            local up = right:Cross(fwd).Unit
+
+                            local a0, a1 = a + up * r0, a + right * (r0 * 0.90)
+                            local a2, a3 = a - up * r0, a - right * (r0 * 0.90)
+                            local b0, b1 = b + up * r1, b + right * (r1 * 0.90)
+                            local b2, b3 = b - up * r1, b - right * (r1 * 0.90)
+
+                            setQuad(seg[1], a0, a1, b1, b0)
+                            setQuad(seg[2], a1, a2, b2, b1)
+                            setQuad(seg[3], a2, a3, b3, b2)
+                            setQuad(seg[4], a3, a0, b0, b3)
+                        end
+
+                        -- 4-sided sharp pyramid (talon, fang, spur, horn tip)
+                        local function newSpikePyramid(color, material, thickness)
+                            return {
+                                newTri(color, 0, material, thickness, false),
+                                newTri(color, 0, material, thickness, false),
+                                newTri(color, 0, material, thickness, false),
+                                newTri(color, 0, material, thickness, false),
+                            }
+                        end
+
+                        local function placeSpikePyramid(pyr, base, tip, r, upHint)
+                            local diff = tip - base
+                            local len = diff.Magnitude
+                            if len < 0.02 then return end
+                            local fwd = diff / len
+                            local ref = upHint or UP
+                            if abs(fwd:Dot(ref)) > 0.96 then ref = Vector3.xAxis end
+                            local right = fwd:Cross(ref).Unit
+                            local up = right:Cross(fwd).Unit
+
+                            local p0, p1 = base + up * r, base + right * (r * 0.78)
+                            local p2, p3 = base - up * r, base - right * (r * 0.78)
+
+                            setTri(pyr[1], p0, p1, tip)
+                            setTri(pyr[2], p1, p2, tip)
+                            setTri(pyr[3], p2, p3, tip)
+                            setTri(pyr[4], p3, p0, tip)
+                        end
+
+                        local function addStaticPyramid(list, base, tip, r, color, material, s, jaw)
+                            local pyr = newSpikePyramid(color, material or MAT.Cobblestone, 0.06 * s)
+                            list[#list + 1] = { pyr = pyr, base = base * s, tip = tip * s, r = r * s, jaw = jaw == true }
+                        end
+
+                        local function addCurvedHorn(rigRef, origin, dir, segLen, segs, r0, bendAxis, bendTotal, C, s)
+                            local pos, d = origin, dir.Unit
+                            local rot = CFrame.fromAxisAngle(bendAxis, bendTotal / segs)
+                            for k = 1, segs do
+                                local f0 = (k - 1) / segs
+                                local f1 = k / segs
+                                local radA = r0 * (1 - 0.86 * f0)
+                                local radB = r0 * (1 - 0.86 * f1)
+                                local nxt = pos + d * segLen
+                                local col = C.plate:Lerp(C.horn, f1)
+                                if k < segs then
+                                    local frustum = newTapered(col, MAT.Granite, 0.06 * s, false)
+                                    rigRef.headFrustums[#rigRef.headFrustums + 1] = {
+                                        seg = frustum, a = pos * s, b = nxt * s, r0 = radA * s, r1 = radB * s, jaw = false,
+                                    }
+                                else
+                                    addStaticPyramid(rigRef.headPyrs, pos, nxt + d * (segLen * 0.35), radA, C.horn, MAT.Granite, s, false)
+                                end
+                                pos = nxt
+                                d = rot:VectorToWorldSpace(d)
+                            end
+                        end
+
+                        -- 8-point anatomical reptilian cross-section ring
+                        local function ringVerts8(pos, right, up, rx, ryTop, ryBot)
+                            return {
+                                pos + up * (ryTop * 1.08),                       -- 1: dorsal spine crest
+                                pos + right * (rx * 0.72) + up * (ryTop * 0.76), -- 2: upper-right rib
+                                pos + right * (rx * 1.00) + up * (ryTop * 0.06), -- 3: mid-right flank
+                                pos + right * (rx * 0.76) - up * (ryBot * 0.74), -- 4: lower-right belly fold
+                                pos - up * (ryBot * 0.98),                       -- 5: ventral belly keel
+                                pos - right * (rx * 0.76) - up * (ryBot * 0.74), -- 6: lower-left belly fold
+                                pos - right * (rx * 1.00) + up * (ryTop * 0.06), -- 7: mid-left flank
+                                pos - right * (rx * 0.72) + up * (ryTop * 0.76), -- 8: upper-left rib
+                            }
+                        end
+
+                        -- 6-point cross-section ring for the lower jaw
+                        local function ringVerts6(pos, right, up, rx, ryTop, ryBot)
+                            return {
+                                pos + up * ryTop,                                -- 1: oral floor center
+                                pos + right * (rx * 0.86) + up * (ryTop * 0.55), -- 2: upper-right gumline
+                                pos + right * (rx * 0.72) - up * (ryBot * 0.65), -- 3: lower-right jaw edge
+                                pos - up * ryBot,                                -- 4: chin keel
+                                pos - right * (rx * 0.72) - up * (ryBot * 0.65), -- 5: lower-left jaw edge
+                                pos - right * (rx * 0.86) + up * (ryTop * 0.55), -- 6: upper-left gumline
+                            }
+                        end
+
+                        -- Weighted quadruped walk-cycle foot trajectory:
+                        -- 60% planted stance (steady ground grip), 40% eased lift, forward reach & firm plant
+                        local function footGaitOffset(phase, stride, lift, fwd, up)
+                            phase = phase % 1
+                            if phase < 0.6 then
+                                local t = phase / 0.6
+                                return fwd * (stride * (0.5 - t)), 0, 0
+                            else
+                                local t = (phase - 0.6) / 0.4
+                                local fwdEase = smoothstep(t)
+                                local arc = sin(t * pi) ^ 0.85
+                                -- Ankle curls backward during first half of swing, extends forward before planting
+                                local curl = sin(t * pi * 2) * 0.35
+                                return fwd * (stride * (-0.5 + fwdEase)) + up * (arc * lift), arc * lift, curl
+                            end
+                        end
+
+                        -- 2-bone IK solver
+                        local function solveKnee(hip, foot, l1, l2, pole)
+                            local axis = foot - hip
+                            local d = axis.Magnitude
+                            if d < 1e-3 then return hip + pole.Unit * l1, foot end
+                            local dir = axis / d
+                            d = clamp(d, abs(l1 - l2) + 1e-3, l1 + l2 - 1e-3)
+                            local a = (l1 * l1 - l2 * l2 + d * d) / (2 * d)
+                            local h = sqrt(max(l1 * l1 - a * a, 0))
+                            local side = pole - dir * pole:Dot(dir)
+                            if side.Magnitude < 1e-3 then side = dir:Cross(UP) end
+                            return hip + dir * a + side.Unit * h, hip + dir * d
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- Volumetric Spatial Collision & Clearance System (Size-Scaled)
+                        ----------------------------------------------------------------------
+                        local function clearModel()
+                            if model then
+                                pcall(function() model:Destroy() end)
+                            end
+                            model, rig = nil, nil
+                            if rawget(genv, '__MUE_FANTASY_DRAGON_MODEL') then
+                                rawset(genv, '__MUE_FANTASY_DRAGON_MODEL', nil)
+                            end
+                        end
+
+                        local function destroyDragon()
+                            if connection then
+                                connection:Disconnect()
+                                connection = nil
+                            end
+                            clearModel()
+                            fl = nil
+                        end
+
+                        local function playerRoot()
+                            local character = dragonPlayer and dragonPlayer.Character
+                            return character and character:FindFirstChild('HumanoidRootPart') or nil
+                        end
+
+                        local function raycastParams()
+                            local params = RaycastParams.new()
+                            params.FilterType = Enum.RaycastFilterType.Exclude
+                            params.IgnoreWater = true
+                            pcall(function() params.RespectCanCollide = true end)
+                            local excluded = {}
+                            for _, plr in ipairs(players:GetPlayers()) do
+                                if plr.Character then excluded[#excluded + 1] = plr.Character end
+                            end
+                            if model then excluded[#excluded + 1] = model end
+                            params.FilterDescendantsInstances = excluded
+                            return params
+                        end
+
+                        local function filteredRaycast(origin, unitDir, dist, params)
+                            local curOrigin = origin
+                            local remaining = dist
+                            for _ = 1, 5 do
+                                if remaining <= 0.05 then break end
+                                local res = workspace:Raycast(curOrigin, unitDir * remaining, params)
+                                if not res then return nil end
+                                local inst = res.Instance
+                                if inst and (inst:IsA('Terrain') or (inst.CanCollide and inst.Transparency < 0.95)) then
+                                    return {
+                                        Position = res.Position,
+                                        Normal = res.Normal,
+                                        Instance = inst,
+                                        Distance = (res.Position - origin).Magnitude,
+                                    }
+                                end
+                                local step = res.Distance + 0.25
+                                remaining = remaining - step
+                                curOrigin = res.Position + unitDir * 0.25
+                            end
+                            return nil
+                        end
+
+                        local function groundRaycast(origin, distance)
+                            return filteredRaycast(origin, V3(0, -1, 0), distance, raycastParams())
+                        end
+
+                        local function solidSpherecast(origin, radius, dir, dist)
+                            if dist <= 0.05 then return nil end
+                            local unitDir = dir.Unit
+                            local params = raycastParams()
+                            local ok, res = pcall(function()
+                                return workspace:Spherecast(origin, radius, unitDir * dist, params)
+                            end)
+                            if ok then
+                                if not res then return nil end
+                                local inst = res.Instance
+                                if inst and (inst:IsA('Terrain') or (inst.CanCollide and inst.Transparency < 0.95)) then
+                                    return res
+                                end
+                            end
+
+                            local ref = abs(unitDir.Y) > 0.95 and Vector3.xAxis or UP
+                            local right = unitDir:Cross(ref).Unit
+                            local up = right:Cross(unitDir).Unit
+                            local rDiag = radius * 0.707
+                            local offsets = {
+                                V3(0, 0, 0),
+                                right * radius, -right * radius,
+                                up * radius, -up * radius,
+                                (right + up) * rDiag, (right - up) * rDiag,
+                                (-right + up) * rDiag, (-right - up) * rDiag,
+                            }
+                            local bestHit, bestDist = nil, dist + 1
+                            for _, off in ipairs(offsets) do
+                                local hit = filteredRaycast(origin + off, unitDir, dist, params)
+                                if hit and hit.Distance < bestDist then
+                                    bestHit = hit
+                                    bestDist = hit.Distance
+                                end
+                            end
+                            return bestHit
+                        end
+
+                        local function checkSpaceClearance(groundPos, s)
+                            local rBody = 6.5 * s
+                            local hBody = 14.5 * s
+                            local params = raycastParams()
+
+                            local headSweepDist = max(1.0, hBody - rBody * 0.75)
+                            if solidSpherecast(groundPos + V3(0, rBody * 0.75 + 0.5, 0), rBody * 0.75, UP, headSweepDist) then
+                                return false
+                            end
+
+                            local bellyOrigin = groundPos + V3(0, 4.2 * s, 0)
+                            local shoulderOrigin = groundPos + V3(0, 8.6 * s, 0)
+                            local probeDist = rBody * 2.2
+                            local clearDists = {}
+                            for k = 1, 8 do
+                                local ang = (k - 1) * (pi * 0.25)
+                                local dir = V3(cos(ang), 0, sin(ang))
+                                local h1 = filteredRaycast(bellyOrigin, dir, probeDist, params)
+                                local h2 = filteredRaycast(shoulderOrigin, dir, probeDist, params)
+                                local d = probeDist
+                                if h1 and h1.Distance < d then d = h1.Distance end
+                                if h2 and h2.Distance < d then d = h2.Distance end
+                                if d < rBody * 1.15 then
+                                    return false
+                                end
+                                clearDists[k] = d
+                            end
+
+                            for k = 1, 4 do
+                                if (clearDists[k] + clearDists[k + 4]) < rBody * 3.1 then
+                                    return false
+                                end
+                            end
+
+                            for k = 1, 4 do
+                                local ang = (k - 1) * (pi * 0.5)
+                                local edgeOrigin = groundPos + V3(cos(ang) * (rBody * 1.15), 4.0 * s, sin(ang) * (rBody * 1.15))
+                                local floorHit = filteredRaycast(edgeOrigin, V3(0, -1, 0), 9.5 * s, params)
+                                if not floorHit or abs(floorHit.Position.Y - groundPos.Y) > 4.2 * s then
+                                    return false
+                                end
+                            end
+
+                            return true
+                        end
+
+                        local function chooseWaypoint()
+                            local root = playerRoot()
+                            if not root or not fl then return false end
+                            local radius = clamp(tonumber(cfg.range) or 165, 80, 320)
+                            fl.turnSign = fl.turnSign or (math.random() < 0.5 and -1 or 1)
+                            if math.random() < 0.18 then fl.turnSign = -fl.turnSign end
+                            local turn = (0.5 + math.random() * 0.75) * fl.turnSign
+                            if math.random() < 0.12 then turn = turn + fl.turnSign * pi * 0.55 end
+                            fl.orbitAngle = (fl.orbitAngle or math.random() * pi * 2) + turn
+                            local distance = radius * (0.55 + math.random() * 0.45)
+                            local x = root.Position.X + cos(fl.orbitAngle) * distance
+                            local z = root.Position.Z + sin(fl.orbitAngle) * distance
+                            local result = groundRaycast(V3(x, root.Position.Y + 2400, z), 4800)
+                            local altitude = clamp(tonumber(cfg.height) or 95, 50, 420)
+                            local soaring = math.random() < 0.22
+                            if soaring then altitude = altitude * (1.4 + math.random() * 0.5) end
+                            local y = root.Position.Y + altitude + math.random(-14, 24)
+                            if result then y = max(y, result.Position.Y + 42 + 62 * cfg.scale) end
+                            fl.target = V3(x, y, z)
+                            fl.nextWp = os.clock() + (soaring and (14 + math.random() * 10) or (9 + math.random() * 7))
+                            return true
+                        end
+
+                        local function findLandingSpot()
+                            local root = playerRoot()
+                            if not root or not fl then return nil end
+                            local s = cfg.scale
+                            local radius = clamp(tonumber(cfg.range) or 165, 80, 320)
+                            for _ = 1, 10 do
+                                local ang = atan2(fl.heading.Z, fl.heading.X) + math.rad(math.random(-70, 70))
+                                local dist = radius * (0.30 + math.random() * 0.55)
+                                local x = root.Position.X + cos(ang) * dist
+                                local z = root.Position.Z + sin(ang) * dist
+                                local result = groundRaycast(V3(x, root.Position.Y + 2400, z), 4800)
+                                if result and result.Normal:Dot(UP) > 0.84 and checkSpaceClearance(result.Position, s) then
+                                    return result.Position
+                                end
+                            end
+                            return nil
+                        end
+
+                        local function findWander(anchor, currentPos, s)
+                            local rBody = 6.5 * s
+                            local curGround = V3(currentPos.X, currentPos.Y - STAND_HEIGHT * s, currentPos.Z)
+                            for _ = 1, 10 do
+                                local ang = math.random() * pi * 2
+                                local dist = (16 + math.random() * 34) * clamp(s, 0.55, 1.5)
+                                local x = anchor.X + cos(ang) * dist
+                                local z = anchor.Z + sin(ang) * dist
+                                local result = groundRaycast(V3(x, anchor.Y + 260, z), 520)
+                                if result and result.Normal:Dot(UP) > 0.78 and (result.Position - anchor).Magnitude < 80 * clamp(s, 0.6, 1.5) then
+                                    if checkSpaceClearance(result.Position, s) then
+                                        local startChest = curGround + V3(0, 4.4 * s, 0)
+                                        local endChest = result.Position + V3(0, 4.4 * s, 0)
+                                        local pathVec = endChest - startChest
+                                        local pathLen = pathVec.Magnitude
+                                        if pathLen > 1.0 and not solidSpherecast(startChest, rBody * 0.92, pathVec / pathLen, pathLen) then
+                                            return result.Position
+                                        end
+                                    end
+                                end
+                            end
+                            return nil
+                        end
+
+                        local function spawnFlight()
+                            local root = playerRoot()
+                            if not root then return false end
+                            local spawn = root.Position + V3(0, cfg.height + 22, cfg.range * 0.62)
+                            fl = {
+                                pos = spawn, heading = V3(0, 0, -1), target = nil, nextWp = 0,
+                                yawRate = 0, bank = 0, climb = 0, bendYaw = 0, flap = 0,
+                                glide = 0, glideTarget = 0, nextGlide = os.clock() + 5 + math.random() * 4,
+                                headPitch = 0, headYawIdle = 0, headRollIdle = 0,
+                                speedNow = 0, walkSpeedSmoothed = 0, orbitAngle = math.random() * pi * 2,
+                                tj = {}, tr = {}, tailReady = false,
+                                breath = { state = 'idle', t = 0, amt = 0, nextAt = os.clock() + 4 + math.random() * 4 },
+                                mode = 'air', groundAmt = 0, groundTarget = 0, gaitPhase = 0,
+                                groundY = spawn.Y - STAND_HEIGHT * cfg.scale,
+                                groundSlopePitch = 0, groundSlopeRoll = 0, crouchAmt = 0,
+                                blockedTimer = 0, lastBlockedTurn = 0,
+                                wanderTarget = nil, nextWander = 0, landSpot = nil, groundUntil = 0, takeoffT = 0,
+                                nextLandCheck = os.clock() + 18 + math.random() * 14,
+                                footSmoothY = {},
+                                -- v7 additions
+                                walkCmd = 0, pauseUntil = 0, justPaused = false, idling = false,
+                                roarT = nil, roarDelay = nil, roarAmt = 0,
+                                dustAcc = 0, launched = false, touchBurst = false,
+                            }
+                            return chooseWaypoint()
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- Glow
+                        ----------------------------------------------------------------------
+                        local function applyGlow()
+                            if not rig then return end
+                            local g = clamp(cfg.glow, 0, 1)
+                            for _, e in ipairs(rig.glow) do
+                                if e.part.Parent then
+                                    e.part.Transparency = 1 - clamp(e.min + e.gain * g, 0, 1)
+                                end
+                            end
+                            for _, tr in ipairs(rig.trails) do
+                                tr.Enabled = g > 0.05
+                            end
+                            local fx = rig.fx
+                            if fx then
+                                fx.belly.Enabled = g > 0.02
+                                fx.belly.Brightness = 2.2 * g
+                                fx.embers.Enabled = g > 0.02
+                                fx.embers.Rate = 16 * g
+                            end
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- Build Skinned Dragon
+                        ----------------------------------------------------------------------
+                        local function buildDragon()
+                            clearModel()
+                            local root = playerRoot()
+                            if not root then return false end
+                            local s = cfg.scale
+                            local C = THEMES[cfg.theme] or THEMES.Inferno
+
+                            local throatCol = C.throat or C.belly
+                            local clawCol = C.claw or C.horn
+                            local hasLimb = C.limb ~= nil
+
+                            model = Instance.new('Model')
+                            model.Name = '__UE_LocalFantasyDragon'
+                            rig = {
+                                n = 0, parts = {}, cfs = {}, s = s, C = C,
+                                static = {}, glow = {}, trails = {},
+                                head = {}, headPyrs = {}, headFrustums = {},
+                                skinQuads = {}, snoutCap = {}, tailCap = {},
+                                jawQuads = {}, jawCap = {},
+                                carapacePlates = {}, bellyScutes = {}, keels = {},
+                                dorsalSpines = {}, legs = {}, wings = {},
+                            }
+
+                            ------------------------------------------------------------------
+                            -- 1. Unified 35-Station Continuous Skin Hull (Snout -> Cranium -> Neck -> Torso -> Tail)
+                            ------------------------------------------------------------------
+                            local totalStations = #HEAD_STATIONS + NECK_N + #TORSO_STATIONS + TAIL_N
+                            local skinThick = 0.16 * s
+                            for seg = 1, totalStations - 1 do
+                                local isBellyAlt = (seg % 2 == 0)
+                                local dorsalCol = C.plate:Lerp(C.body, 0.25)
+                                local upperFlankCol = C.body
+                                local lowerFlankCol = C.body:Lerp(C.belly, 0.22)
+
+                                -- Underside: yellow throat on the head, yellow-olive neck, olive belly/tail
+                                local bellyBase = C.belly
+                                if seg <= #HEAD_STATIONS then
+                                    bellyBase = throatCol
+                                elseif seg <= #HEAD_STATIONS + NECK_N then
+                                    bellyBase = throatCol:Lerp(C.belly, 0.4)
+                                end
+                                local bellyCol = isBellyAlt and bellyBase or bellyBase:Lerp(C.body, 0.16)
+
+                                local function fc(col, q, amt)
+                                    return facet(col, seg, q, amt or 0.14)
+                                end
+
+                                rig.skinQuads[seg] = {
+                                    newQuad(fc(dorsalCol, 1, 0.24), MAT.Cobblestone, skinThick, true),
+                                    newQuad(fc(upperFlankCol, 2, 0.20), MAT.Pebble, skinThick, true),
+                                    newQuad(fc(lowerFlankCol, 3, 0.14), MAT.Pebble, skinThick, false),
+                                    newQuad(fc(bellyCol, 4, 0.10), MAT.Sandstone, skinThick, false),
+                                    newQuad(fc(bellyCol, 5, 0.10), MAT.Sandstone, skinThick, false),
+                                    newQuad(fc(lowerFlankCol, 6, 0.14), MAT.Pebble, skinThick, false),
+                                    newQuad(fc(upperFlankCol, 7, 0.20), MAT.Pebble, skinThick, true),
+                                    newQuad(fc(dorsalCol, 8, 0.24), MAT.Cobblestone, skinThick, true),
+                                }
+                            end
+
+                            for k = 1, 8 do
+                                rig.snoutCap[k] = newTri(C.plate, 0, MAT.Cobblestone, skinThick * 0.8, false)
+                                rig.tailCap[k] = newTri(C.plate, 0, MAT.Cobblestone, skinThick * 0.8, false)
+                            end
+
+                            -- Overlapping Armored Carapace Plates + Scale Trim + Ribbed Ventral Scutes + Keel Fins
+                            -- Placed along the neck, shoulders, torso, and tail root (stations 7..25)
+                            local firstArmorSt = #HEAD_STATIONS + 1
+                            local lastArmorSt = #HEAD_STATIONS + NECK_N + #TORSO_STATIONS + 4
+                            for stIdx = firstArmorSt, lastArmorSt do
+                                local isShoulderOrHip = (stIdx == 15 or stIdx == 16 or stIdx == 20)
+                                local plateMat = isShoulderOrHip and MAT.Cobblestone or MAT.Pebble
+                                local plateCol = facet(C.plate, stIdx, 11, 0.22)
+                                local flankCol = facet(C.plate:Lerp(C.body, 0.35), stIdx, 12, 0.20)
+                                rig.carapacePlates[#rig.carapacePlates + 1] = {
+                                    station = stIdx,
+                                    dorsal = newQuad(plateCol, plateMat, 0.12 * s, true),
+                                    trimTop = newQuad(C.trim, MAT.Sandstone, 0.08 * s, false),
+                                    flankR = newQuad(flankCol, MAT.Pebble, 0.12 * s, true),
+                                    trimR = newQuad(C.trim, MAT.Sandstone, 0.08 * s, false),
+                                    flankL = newQuad(facet(C.plate:Lerp(C.body, 0.35), stIdx, 13, 0.20), MAT.Pebble, 0.12 * s, true),
+                                    trimL = newQuad(C.trim, MAT.Sandstone, 0.08 * s, false),
+                                }
+                                local scuteCol = (stIdx % 2 == 0) and throatCol:Lerp(C.belly, 0.3) or C.belly:Lerp(C.trim, 0.2)
+                                rig.bellyScutes[#rig.bellyScutes + 1] = {
+                                    station = stIdx,
+                                    scute = newQuad(facet(scuteCol, stIdx, 14, 0.12), MAT.Sandstone, 0.10 * s, false),
+                                }
+                                -- Raised shard fins along both upper ribs (crystalline armor crest)
+                                local finCol = facet(C.plate:Lerp(C.trim, 0.40), stIdx, 15, 0.18)
+                                local finH = (0.9 + 0.9 * hash01(stIdx, 3)) * (isShoulderOrHip and 1.35 or 1.0) * s
+                                rig.keels[#rig.keels + 1] = {
+                                    station = stIdx, h = finH,
+                                    r = newTri(finCol, 0, MAT.Cobblestone, 0.07 * s, false),
+                                    l = newTri(finCol, 0, MAT.Cobblestone, 0.07 * s, false),
+                                }
+                            end
+
+                            -- Swept-back dorsal spines along the spine crest
+                            local firstSpineStation = #HEAD_STATIONS + 1
+                            local lastSpineStation = totalStations - 3
+                            local numSpines = lastSpineStation - firstSpineStation + 1
+                            for idx = 1, numSpines do
+                                local f = (idx - 1) / max(numSpines - 1, 1)
+                                local h = clamp(2.8 - f * 1.9, 0.75, 2.8) * s
+                                local len = clamp(2.4 - f * 1.3, 0.9, 2.4) * s
+                                local part = newPart('WedgePart', 'DorsalSpine', V3(0.32 * s, h, len), C.plate:Lerp(C.trim, 0.25), MAT.Cobblestone, 0, true)
+                                rig.dorsalSpines[idx] = { i = reg(part), h = h, station = firstSpineStation + idx - 1 }
+                            end
+
+                            ------------------------------------------------------------------
+                            -- 2. Sculpted Video-Game Dragon Head, Nasal & Twin Horns, Frill & Jaw
+                            ------------------------------------------------------------------
+                            local function HPart(class, name, size, pos, color, material, transparency, rot, jaw, shadow)
+                                local part = newPart(class, name, size * s, color, material or MAT.Pebble, transparency or 0, shadow ~= false)
+                                rig.head[#rig.head + 1] = { i = reg(part), rel = CF(pos * s) * (rot or CF()), jaw = jaw == true }
+                                return part
+                            end
+
+                            for seg = 1, #JAW_STATIONS - 1 do
+                                local jawCol = (seg % 2 == 0) and C.plate or C.plate:Lerp(C.body, 0.25)
+                                local chinCol = throatCol:Lerp(C.plate, 0.25)
+                                rig.jawQuads[seg] = {
+                                    newQuad(C.membrane:Lerp(BLACK, 0.35), MAT.SmoothPlastic, 0.08 * s, false),
+                                    newQuad(facet(jawCol, seg, 21, 0.16), MAT.Cobblestone, 0.10 * s, true),
+                                    newQuad(facet(chinCol, seg, 22, 0.10), MAT.Sandstone, 0.10 * s, false),
+                                    newQuad(facet(chinCol, seg, 23, 0.10), MAT.Sandstone, 0.10 * s, false),
+                                    newQuad(facet(jawCol, seg, 24, 0.16), MAT.Cobblestone, 0.10 * s, true),
+                                    newQuad(C.membrane:Lerp(BLACK, 0.35), MAT.SmoothPlastic, 0.08 * s, false),
+                                }
+                            end
+                            for k = 1, 6 do
+                                rig.jawCap[k] = newTri(C.plate, 0, MAT.Cobblestone, 0.08 * s, false)
+                            end
+
+                            rig.mouthGlow = HPart('Part', 'MouthGlow', V3(1.6, 0.4, 6.2), V3(0, -1.55, -6.2), C.glow, MAT.Neon, 1, nil, true, false)
+                            rig.mouth = HPart('Part', 'MouthAnchor', V3(0.4, 0.4, 0.4), V3(0, -1.25, -12.6), C.glow, MAT.SmoothPlastic, 1, nil, false, false)
+
+                            rig.jawMembranes = {
+                                newTri(C.membrane, 0.05, MAT.SmoothPlastic, 0.08 * s, false),
+                                newTri(C.membrane, 0.05, MAT.SmoothPlastic, 0.08 * s, false),
+                            }
+
+                            -- Prominent curved nasal horn on the snout bridge
+                            addCurvedHorn(rig, V3(0, 1.35, -9.2), V3(0, 0.72, -0.45), 1.5, 3, 0.72, V3(1, 0, 0), -0.65, C, s)
+
+                            for _, sd in ipairs({ -1, 1 }) do
+                                HPart('WedgePart', 'BrowRidge', V3(1.10, 1.05, 4.2), V3(sd * 2.15, 2.05, -4.2),
+                                    C.plate, MAT.Cobblestone, 0, CFA(math.rad(-14), sd * math.rad(10), sd * math.rad(-18)))
+                                HPart('Part', 'EyeSocket', V3(1.35, 1.20, 1.95), V3(sd * 2.25, 0.90, -4.5), C.body, MAT.Pebble)
+
+                                local eye = HPart('Part', 'Eye', V3(0.64, 0.84, 1.25), V3(sd * 2.65, 0.95, -4.55), C.eye, MAT.Neon, 0, nil, false, false)
+                                addGlow(eye, 0.8, 0.2)
+                                HPart('Part', 'Pupil', V3(0.14, 0.72, 0.20), V3(sd * 2.98, 0.95, -4.55), rgb(8, 6, 10), MAT.SmoothPlastic, 0, nil, false, false)
+
+                                local nostril = HPart('WedgePart', 'Nostril', V3(0.52, 0.44, 0.88), V3(sd * 0.85, 0.35, -11.7), C.glow, MAT.Neon, 0, nil, false, false)
+                                addGlow(nostril, 0.2, 0.8)
+
+                                -- Swept-back multi-segment twin main horns
+                                addCurvedHorn(rig, V3(sd * 1.65, 2.05, -0.8), V3(sd * 0.32, 0.48, 0.92), 2.4, 4, 1.12, V3(1, 0, 0), -0.85, C, s)
+                                -- Flared temple / cheek horns
+                                addCurvedHorn(rig, V3(sd * 2.35, 0.85, -0.8), V3(sd * 0.85, 0.14, 0.68), 1.9, 3, 0.80, V3(1, 0, 0), -0.55, C, s)
+                                -- Spiky occipital frill horns ringing the back of the head
+                                addStaticPyramid(rig.headPyrs, V3(sd * 2.05, 2.15, -3.5), V3(sd * 2.85, 4.25, -1.5), 0.60, C.horn, MAT.Granite, s, false)
+                                addStaticPyramid(rig.headPyrs, V3(sd * 2.25, 1.60, -0.2), V3(sd * 4.40, 3.10, 2.40), 0.56, C.horn, MAT.Granite, s, false)
+
+                                -- Crown fan of orange spikes sweeping back over the skull
+                                for k = 0, 3 do
+                                    local zz = -3.1 + k * 0.95
+                                    addStaticPyramid(rig.headPyrs,
+                                        V3(sd * (1.55 + 0.10 * k), 2.35 - 0.05 * k, zz),
+                                        V3(sd * (2.45 + 0.55 * k), 4.0 + 0.55 * (1 - k * 0.2), zz + 2.1 + 0.25 * k),
+                                        0.40 - 0.03 * k, C.trim, MAT.Granite, s, false)
+                                end
+
+                                -- Cheek & jaw spikes
+                                addStaticPyramid(rig.headPyrs, V3(sd * 2.45, -0.15, -0.8), V3(sd * 5.6, 0.25, 2.4), 0.55, C.plate, MAT.Cobblestone, s, false)
+                                addStaticPyramid(rig.headPyrs, V3(sd * 2.35, -0.85, -1.2), V3(sd * 4.9, -1.2, 1.2), 0.45, C.plate, MAT.Cobblestone, s, false)
+                                addStaticPyramid(rig.headPyrs, V3(sd * 1.40, -2.3, -6.0), V3(sd * 2.05, -3.7, -5.0), 0.42, C.plate, MAT.Cobblestone, s, true)
+                                addStaticPyramid(rig.headPyrs, V3(sd * 1.10, -2.2, -3.2), V3(sd * 1.7, -3.5, -2.3), 0.38, C.plate, MAT.Cobblestone, s, true)
+
+                                -- Fangs
+                                for k = 0, 4 do
+                                    local fang = (k == 1 or k == 3)
+                                    local x = sd * (1.52 - 0.14 * k)
+                                    local z = -5.2 - k * 1.45
+                                    addStaticPyramid(rig.headPyrs, V3(x, -1.10, z),
+                                        V3(x + sd * 0.08, -1.10 - (fang and 1.75 or 1.05), z - 0.12), 0.27, C.horn, MAT.SmoothPlastic, s, false)
+                                    local lx = sd * (1.22 - 0.11 * k)
+                                    local lz = -5.8 - k * 1.45
+                                    addStaticPyramid(rig.headPyrs, V3(lx, -1.55, lz),
+                                        V3(lx, -1.55 + (k == 3 and 1.35 or 0.85), lz - 0.08), 0.23, C.horn, MAT.SmoothPlastic, s, true)
+                                end
+                            end
+
+                            addStaticPyramid(rig.headPyrs, V3(0, -2.3, -9.8), V3(0, -4.2, -9.2), 0.54, C.plate, MAT.Cobblestone, s, true)
+                            for k = 0, 3 do
+                                local z = -3.6 + k * 1.65
+                                local h = ({ 1.6, 2.05, 2.25, 1.85 })[k + 1]
+                                HPart('WedgePart', 'HeadCrest', V3(0.30, h, 1.6), V3(0, 2.15 + h * 0.5, z), C.plate:Lerp(C.trim, 0.3), MAT.Cobblestone)
+                            end
+
+                            ------------------------------------------------------------------
+                            -- 3. Tail Fin Webbing
+                            ------------------------------------------------------------------
+                            rig.tailFin = {
+                                newTri(C.membrane, 0.05, MAT.SmoothPlastic, 0.06 * s, false),
+                                newTri(C.membrane, 0.05, MAT.SmoothPlastic, 0.06 * s, false),
+                                newTri(C.membrane, 0.05, MAT.SmoothPlastic, 0.06 * s, false),
+                                newTri(C.membrane, 0.05, MAT.SmoothPlastic, 0.06 * s, false),
+                            }
+
+                            ------------------------------------------------------------------
+                            -- 4. Articulated Shoulder/Thigh Muscle Caps + 3-Bone Digitigrade Legs
+                            ------------------------------------------------------------------
+                            for _, sd in ipairs({ -1, 1 }) do
+                                for li, d in ipairs(LEGS) do
+                                    local front = li == 1
+                                    local leg = {
+                                        hip = V3(d.hip.X * sd, d.hip.Y, d.hip.Z),
+                                        target = V3(d.foot.X * sd, d.foot.Y, d.foot.Z),
+                                        l1 = d.l1 * s, l2 = d.l2 * s, l3 = d.l3 * s,
+                                        pole = V3(d.pole.X * sd, d.pole.Y, d.pole.Z),
+                                        hockBack = d.hockBack,
+                                        r1 = d.r1 * s, r2 = d.r2 * s, r3 = d.r3 * s, r4 = d.r4 * s,
+                                        swing = d.swing, claws = {}, sd = sd, front = front,
+                                        gaitPhase0 = ((front and sd == -1) or (not front and sd == 1)) and 0 or 0.5,
+                                        id = (#rig.legs + 1),
+                                    }
+                                    local shinCol = hasLimb and C.limb:Lerp(C.plate, 0.12) or C.body:Lerp(C.plate, 0.25)
+                                    local hockCol = hasLimb and C.limb:Lerp(C.body, 0.20) or C.plate:Lerp(C.trim, 0.22)
+                                    local pawCol = hasLimb and C.limb or C.plate
+                                    local toeCol = hasLimb and C.limb:Lerp(C.plate, 0.10) or C.body:Lerp(C.plate, 0.3)
+                                    -- Sculpted shoulder blade / haunch muscle cap that flexes with the leg
+                                    leg.muscleCap = newTapered(facet(C.plate, li, sd + 3, 0.2), MAT.Cobblestone, 0.12 * s, true)
+                                    leg.thigh = newTapered(C.body, MAT.Pebble, 0.12 * s, true)
+                                    leg.shin = newTapered(shinCol, MAT.Pebble, 0.10 * s, true)
+                                    leg.hock = newTapered(hockCol, MAT.Cobblestone, 0.09 * s, true)
+                                    leg.kneePlate = newSpikePyramid(C.plate:Lerp(C.trim, 0.3), MAT.Cobblestone, 0.08 * s)
+                                    leg.hockSpur = newSpikePyramid(C.plate:Lerp(C.trim, 0.3), MAT.Cobblestone, 0.07 * s)
+                                    leg.paw = newTapered(pawCol, MAT.Cobblestone, 0.08 * s, true)
+                                    for c = 1, 4 do
+                                        leg.claws[c] = {
+                                            toe = newTapered(toeCol, MAT.Pebble, 0.06 * s, false),
+                                            talon = newSpikePyramid(clawCol, MAT.Granite, 0.05 * s),
+                                        }
+                                    end
+                                    rig.legs[leg.id] = leg
+                                end
+                            end
+
+                            ------------------------------------------------------------------
+                            -- 5. Articulated Wing Bones, Elbow/Thumb Claws & Layered Membrane
+                            ------------------------------------------------------------------
+                            for _, sd in ipairs({ -1, 1 }) do
+                                local wg = { sd = sd, fA = {}, fB = {}, tip = {} }
+                                wg.upper = newTapered(C.body:Lerp(C.bone, 0.45), MAT.Pebble, 0.10 * s, true)
+                                wg.fore = newTapered(C.bone, MAT.Cobblestone, 0.08 * s, true)
+                                wg.claw = newSpikePyramid(clawCol, MAT.Granite, 0.06 * s)
+                                wg.elbowSpur = newSpikePyramid(C.plate:Lerp(C.trim, 0.3), MAT.Cobblestone, 0.06 * s)
+                                for j = 1, 4 do
+                                    wg.fA[j] = newTapered(C.bone, MAT.Cobblestone, 0.06 * s, true)
+                                    wg.fB[j] = newTapered(C.bone, MAT.Cobblestone, 0.05 * s, false)
+                                    local tipPart = newPart('WedgePart', 'WingTip', V3(0.55, 0.55, 1.6) * s, C.glow, MAT.Neon, 0, false)
+                                    wg.tip[j] = { p = tipPart, i = reg(tipPart) }
+                                    addGlow(tipPart, 0, 1.3)
+                                    if j >= 2 then addTrail(tipPart, 1.1 * s, 0.5) end
+                                end
+                                local function tri(tone)
+                                    return newTri(C.membrane:Lerp(C.edge, tone * 0.72), 0.10 + 0.16 * tone, MAT.SmoothPlastic, 0.05 * s, true)
+                                end
+                                wg.tris = {
+                                    tri(0.05), tri(0.05), tri(0.10), tri(0.65), tri(0.40),
+                                    tri(0.00), tri(0.45), tri(0.45), tri(0.70),
+                                    tri(0.00), tri(0.45), tri(0.45), tri(0.70),
+                                    tri(0.00), tri(0.45), tri(0.45), tri(0.70),
+                                    tri(0.25),
+                                }
+                                rig.wings[sd] = wg
+                            end
+
+                            ------------------------------------------------------------------
+                            -- 6. Effects: Belly Light, Embers, Fire Breath, Dust
+                            ------------------------------------------------------------------
+                            local function emitter(parent, props)
+                                local e = Instance.new('ParticleEmitter')
+                                for k, v in pairs(props) do e[k] = v end
+                                e.Parent = parent
+                                return e
+                            end
+                            local okFx, errFx = pcall(function()
+                                local fx = {}
+                                local lp = newPart('Part', 'BellyLight', V3(0.4, 0.4, 0.4), C.glow, MAT.SmoothPlastic, 1, false)
+                                addStatic(lp, CF(V3(0, -5.2, -4) * s))
+                                fx.belly = Instance.new('PointLight')
+                                fx.belly.Color = C.glow
+                                fx.belly.Shadows = false
+                                fx.belly.Range = clamp(18 + 40 * s, 18, 60)
+                                fx.belly.Parent = lp
+
+                                local ea = newPart('Part', 'EmberSource', V3(0.4, 0.4, 0.4), C.glow, MAT.SmoothPlastic, 1, false)
+                                addStatic(ea, CF(V3(0, 1.5, 4) * s))
+                                fx.embers = emitter(ea, {
+                                    Texture = 'rbxasset://textures/particles/sparkles_main.dds',
+                                    Color = ColorSequence.new(C.glow, C.edge),
+                                    Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.5 * s), NumberSequenceKeypoint.new(1, 0) }),
+                                    Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.1), NumberSequenceKeypoint.new(1, 1) }),
+                                    Lifetime = NumberRange.new(1.8, 3.2), Speed = NumberRange.new(0.5, 3),
+                                    SpreadAngle = Vector2.new(180, 180), Rate = 8, LightEmission = 1,
+                                    Acceleration = V3(0, 1.5, 0), LockedToPart = false, Enabled = true,
+                                })
+
+                                local att = Instance.new('Attachment')
+                                att.CFrame = CFA(-pi / 2, 0, 0)
+                                att.Parent = rig.mouth
+                                fx.fire = emitter(att, {
+                                    Texture = 'rbxasset://textures/particles/fire_main.dds',
+                                    Color = ColorSequence.new({
+                                        ColorSequenceKeypoint.new(0, C.fireA), ColorSequenceKeypoint.new(0.4, C.fireB),
+                                        ColorSequenceKeypoint.new(1, C.body),
+                                    }),
+                                    Size = NumberSequence.new({
+                                        NumberSequenceKeypoint.new(0, 1.2 * s), NumberSequenceKeypoint.new(0.45, 4.6 * s),
+                                        NumberSequenceKeypoint.new(1, 8 * s),
+                                    }),
+                                    Transparency = NumberSequence.new({
+                                        NumberSequenceKeypoint.new(0, 0.15), NumberSequenceKeypoint.new(0.6, 0.45),
+                                        NumberSequenceKeypoint.new(1, 1),
+                                    }),
+                                    Lifetime = NumberRange.new(0.5, 0.9), Speed = NumberRange.new(70, 90), Rate = 240,
+                                    SpreadAngle = Vector2.new(6, 6), Rotation = NumberRange.new(0, 360),
+                                    RotSpeed = NumberRange.new(-120, 120), LightEmission = 1,
+                                    LockedToPart = false, Enabled = false,
+                                })
+                                fx.smoke = emitter(att, {
+                                    Texture = 'rbxasset://textures/particles/smoke_main.dds',
+                                    Color = ColorSequence.new(C.plate, rgb(20, 20, 24)),
+                                    Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 2 * s), NumberSequenceKeypoint.new(1, 10 * s) }),
+                                    Transparency = NumberSequence.new({
+                                        NumberSequenceKeypoint.new(0, 0.55), NumberSequenceKeypoint.new(1, 1),
+                                    }),
+                                    Lifetime = NumberRange.new(1.4, 2.2), Speed = NumberRange.new(20, 34), Rate = 40,
+                                    SpreadAngle = Vector2.new(20, 20), Rotation = NumberRange.new(0, 360),
+                                    RotSpeed = NumberRange.new(-40, 40), Acceleration = V3(0, 5, 0),
+                                    LockedToPart = false, Enabled = false,
+                                })
+                                fx.sparks = emitter(att, {
+                                    Texture = 'rbxasset://textures/particles/sparkles_main.dds',
+                                    Color = ColorSequence.new(C.fireA, C.fireB),
+                                    Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.6 * s), NumberSequenceKeypoint.new(1, 0) }),
+                                    Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) }),
+                                    Lifetime = NumberRange.new(0.6, 1.4), Speed = NumberRange.new(40, 90), Rate = 60,
+                                    SpreadAngle = Vector2.new(22, 22), LightEmission = 1,
+                                    Acceleration = V3(0, -18, 0), LockedToPart = false, Enabled = false,
+                                })
+                                fx.light = Instance.new('PointLight')
+                                fx.light.Color = C.fireB
+                                fx.light.Shadows = false
+                                fx.light.Range = clamp(24 + 30 * s, 24, 60)
+                                fx.light.Brightness = 0
+                                fx.light.Enabled = false
+                                fx.light.Parent = rig.mouth
+                                rig.fx = fx
+
+                                -- Dust puffs (footfalls, landing, takeoff downwash). Part is moved manually, not via bulk move.
+                                local dp = newPart('Part', 'DustSource', V3(0.4, 0.4, 0.4), C.glow, MAT.SmoothPlastic, 1, false)
+                                rig.dustPart = dp
+                                rig.dust = emitter(dp, {
+                                    Texture = 'rbxasset://textures/particles/smoke_main.dds',
+                                    Color = ColorSequence.new(rgb(178, 170, 158), rgb(140, 134, 126)),
+                                    Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1.4 * s), NumberSequenceKeypoint.new(1, 6.5 * s) }),
+                                    Transparency = NumberSequence.new({
+                                        NumberSequenceKeypoint.new(0, 0.55), NumberSequenceKeypoint.new(1, 1),
+                                    }),
+                                    Lifetime = NumberRange.new(0.8, 1.6), Speed = NumberRange.new(6, 20),
+                                    SpreadAngle = Vector2.new(80, 80), Rotation = NumberRange.new(0, 360),
+                                    RotSpeed = NumberRange.new(-50, 50), Acceleration = V3(0, 3, 0),
+                                    Rate = 0, LockedToPart = false, Enabled = true,
+                                })
+                            end)
+                            if not okFx then warn('[Fantasy Dragon] effects disabled: ' .. tostring(errFx)) end
+
+                            rawset(genv, '__MUE_FANTASY_DRAGON_MODEL', model)
+                            applyGlow()
+                            return true
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- Wings: Flight Beats + Iconic High-Arched Grounded Cape Pose
+                        ----------------------------------------------------------------------
+                        local function wingPose(sd, p, amp, glide, tuck, s)
+                            local rawSin = sin(p)
+                            local shapedLift = rawSin - 0.18 * sin(2 * p)
+                            local fold = clamp(cos(p), 0, 1) * (1 - glide)
+                            local a1 = 0.16 + 0.65 * shapedLift * amp
+                            local a2 = -0.04 + 0.44 * sin(p - 0.85) * amp
+                            local a3 = -0.08 + 0.60 * sin(p - 1.65) * amp
+                            local out, back = V3(sd, 0, 0), V3(0, 0, 1)
+                            local S = V3(sd * 4.4, 3.0, -5.4) * s
+
+                            -- Airborne directions
+                            local d1Air = (out * cos(a1) + UP * sin(a1) + back * 0.10).Unit
+                            local b = a1 + a2
+                            local d2Air = (out * cos(b) + UP * sin(b) + back * (0.40 + 0.58 * fold)).Unit
+
+                            -- Grounded pose: elbows arch high above back, forearms reach
+                            -- forward-and-down to prominent wrist claws, fingers drape back like a cloak
+                            local d1Tuck = (out * 0.46 + UP * 0.85 + back * 0.25).Unit
+                            local d2Tuck = (out * 0.34 - UP * 0.60 - back * 0.72).Unit
+
+                            local d1 = d1Air:Lerp(d1Tuck, tuck).Unit
+                            local d2 = d2Air:Lerp(d2Tuck, tuck).Unit
+
+                            local E = S + d1 * (14 * s * (1 - 0.08 * tuck))
+                            local W = E + d2 * (17 * s * (1 - 0.16 * fold) * (1 - 0.14 * tuck))
+
+                            local c = b + a3
+                            local bend = (0.10 - 0.42 * cos(p) * amp * (1 - glide)) * (1 - tuck) - 0.12 * tuck
+                            local J, T = {}, {}
+                            for j = 1, 4 do
+                                local lag = (j - 1) * 0.15 * (1 - glide) * (1 - tuck)
+                                local cLag = c - 0.22 * sin(p - 1.65 - lag) * amp * (1 - glide) * (1 - tuck)
+                                local phiAir = WING_PHI[j] * (1 - 0.30 * fold)
+                                local hAir = out * cos(phiAir) + back * sin(phiAir)
+                                local dAAir = (hAir * cos(cLag) + UP * sin(cLag)).Unit
+
+                                -- Grounded finger fan: sweeps backward & gently downward from the arched wrist
+                                local dATuck = (out * (0.28 - 0.04 * j) - UP * (0.12 + 0.06 * j) + back * 0.94).Unit
+                                local dA = dAAir:Lerp(dATuck, tuck).Unit
+
+                                local len = WING_LEN[j] * s * (1 - 0.20 * fold) * (1 - 0.26 * tuck)
+                                J[j] = W + dA * (len * 0.5)
+
+                                local c2 = cLag + bend
+                                local h2Air = out * cos(phiAir + 0.10) + back * sin(phiAir + 0.10)
+                                local dBAir = (h2Air * cos(c2) + UP * sin(c2)).Unit
+                                local dBTuck = (out * (0.20 - 0.03 * j) - UP * (0.24 + 0.07 * j) + back * 0.92).Unit
+                                local dB = dBAir:Lerp(dBTuck, tuck).Unit
+                                T[j] = J[j] + dB * (len * 0.55)
+                            end
+                            local R = V3(sd * 3.4, -0.8, 8.6) * s
+                            return S, E, W, J, T, R
+                        end
+
+                        local function updateWing(wg, p, amp, glide, tuck, rootCF, s)
+                            local S, E, W, J, T, R = wingPose(wg.sd, p, amp, glide, tuck, s)
+                            local pS, pE, pW, pR = rootCF * S, rootCF * E, rootCF * W, rootCF * R
+                            local pJ, pT = {}, {}
+                            for j = 1, 4 do
+                                pJ[j] = rootCF * J[j]
+                                pT[j] = rootCF * T[j]
+                            end
+                            local bodyUp = rootCF.UpVector
+                            placeTapered(wg.upper, pS, pE, 1.65 * s, 1.12 * s, bodyUp)
+                            placeTapered(wg.fore, pE, pW, 1.08 * s, 0.78 * s, bodyUp)
+
+                            local elbowBack = (pE - pS).Unit - (pW - pE).Unit
+                            elbowBack = elbowBack.Magnitude > 1e-3 and elbowBack.Unit or -rootCF.LookVector
+                            placeSpikePyramid(wg.elbowSpur, pE, pE + elbowBack * (2.8 * s), 0.48 * s, bodyUp)
+
+                            local clawDir = rootCF:VectorToWorldSpace(V3(wg.sd * 0.22, 0.48, -0.85)).Unit
+                            placeSpikePyramid(wg.claw, pW, pW + clawDir * (4.8 * s), 0.55 * s, bodyUp)
+
+                            for j = 1, 4 do
+                                local rRoot = (0.62 - 0.05 * j) * s
+                                local rMid = (0.38 - 0.03 * j) * s
+                                local rTip = 0.14 * s
+                                placeTapered(wg.fA[j], pW, pJ[j], rRoot, rMid, bodyUp)
+                                placeTapered(wg.fB[j], pJ[j], pT[j], rMid, rTip, bodyUp)
+                                rig.cfs[wg.tip[j].i] = CFrame.lookAt(pT[j], pT[j] + (pT[j] - pJ[j]))
+                            end
+
+                            local tr = wg.tris
+                            local sag = V3(0, -(0.5 + 0.9 * glide) * s * (1 - 0.5 * tuck), 0)
+                            setTri(tr[1], pS, pE, pW)
+                            setTri(tr[2], pS, pW, pR)
+                            local hm = (pT[4] + pR) * 0.5
+                            hm = hm + (pJ[4] - hm) * 0.18 + sag
+                            setTri(tr[3], pW, pJ[4], pR)
+                            setTri(tr[4], pJ[4], pT[4], hm)
+                            setTri(tr[5], pJ[4], hm, pR)
+                            for i = 1, 3 do
+                                local k = 6 + (i - 1) * 4
+                                local mid = (pT[i] + pT[i + 1]) * 0.5
+                                local m = mid + (pW - mid) * 0.15 + sag
+                                setTri(tr[k], pW, pJ[i], pJ[i + 1])
+                                setTri(tr[k + 1], m, pT[i + 1], pJ[i + 1])
+                                setTri(tr[k + 2], m, pJ[i + 1], pJ[i])
+                                setTri(tr[k + 3], m, pJ[i], pT[i])
+                            end
+                            local pLead = (pS + pW) * 0.5 + (pW - pE) * 0.14
+                            setTri(tr[18], pS, pLead, pW)
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- 3-Bone Digitigrade Legs + Articulated Muscle Caps + Terrain Snapping
+                        ----------------------------------------------------------------------
+                        local function updateLeg(leg, rootCF, s, flightSwing, groundAmt, gaitPhase, stride, lift, dt)
+                            local hip = rootCF * (leg.hip * s)
+                            local baseTarget = rootCF * (leg.target * s)
+                            local bodyFwd = V3(rootCF.LookVector.X, 0, rootCF.LookVector.Z)
+                            bodyFwd = bodyFwd.Magnitude > 1e-3 and bodyFwd.Unit or rootCF.LookVector
+                            local bodyUp = rootCF.UpVector
+
+                            local airTuck = rootCF:VectorToWorldSpace(V3(leg.sd * 0.45, 2.8, leg.front and 2.5 or 4.5) * s)
+                            local flightOffset = airTuck + rootCF:VectorToWorldSpace(leg.swing * s) * flightSwing
+                            local gaitOffset, footLift, ankleCurl = footGaitOffset(gaitPhase + leg.gaitPhase0, stride, lift, bodyFwd, UP)
+
+                            local footTarget = baseTarget + flightOffset * (1 - groundAmt) + gaitOffset * groundAmt
+                            local groundNormal = UP
+
+                            if groundAmt > 0.02 then
+                                local rayOrigin = V3(footTarget.X, hip.Y + 6 * s, footTarget.Z)
+                                local hit = groundRaycast(rayOrigin, 26 * s)
+                                if hit then
+                                    groundNormal = hit.Normal
+                                    local rawGroundY = hit.Position.Y
+                                    local prevY = fl.footSmoothY[leg.id] or rawGroundY
+                                    local smoothY = damp(prevY, rawGroundY, 22, dt)
+                                    fl.footSmoothY[leg.id] = smoothY
+                                    local plantedY = smoothY + (0.36 * s) + footLift
+                                    local snapped = V3(footTarget.X, plantedY, footTarget.Z)
+                                    footTarget = footTarget:Lerp(snapped, groundAmt)
+                                end
+                            else
+                                fl.footSmoothY[leg.id] = nil
+                            end
+
+                            -- Footfall dust: puff when the foot wraps from swing back into stance
+                            local ph = (gaitPhase + leg.gaitPhase0) % 1
+                            if leg.prevPh and ph < leg.prevPh - 0.5 and groundAmt > 0.7
+                                and stride > GAIT_STRIDE * s * 0.3 and rig.dust and rig.dustPart then
+                                rig.dustPart.CFrame = CF(footTarget)
+                                rig.dust:Emit(2)
+                            end
+                            leg.prevPh = ph
+
+                            local surfUp = UP:Lerp(groundNormal, groundAmt).Unit
+                            local flatLook = rootCF.LookVector - surfUp * rootCF.LookVector:Dot(surfUp)
+                            local fwd = flatLook.Magnitude > 1e-3 and flatLook.Unit or rootCF.LookVector
+                            local right = fwd:Cross(surfUp).Unit
+
+                            local hockGrounded = footTarget + surfUp * (leg.l3 * 0.90) - fwd * (leg.l3 * leg.hockBack) + right * (leg.sd * 0.22 * s)
+                            local hockAir = footTarget - rootCF.LookVector * (leg.l3 * 0.85) + bodyUp * (leg.l3 * 0.35)
+                            local hockTarget = hockAir:Lerp(hockGrounded, groundAmt)
+
+                            local pole = rootCF:VectorToWorldSpace(leg.pole)
+                            local knee, hock = solveKnee(hip, hockTarget, leg.l1, leg.l2, pole)
+                            local ankleToFoot = footTarget - hock
+                            local foot = footTarget
+                            if ankleToFoot.Magnitude > leg.l3 * 1.18 then
+                                hock = foot - ankleToFoot.Unit * (leg.l3 * 1.18)
+                            end
+
+                            -- Articulated shoulder / thigh muscle cap bridging torso to mid-thigh
+                            local capTop = hip + bodyUp * (1.8 * s) - right * (leg.sd * 0.8 * s)
+                            local capBot = hip:Lerp(knee, 0.55)
+                            placeTapered(leg.muscleCap, capTop, capBot, leg.r1 * 1.35, leg.r1 * 1.05, bodyUp)
+
+                            placeTapered(leg.thigh, hip, knee, leg.r1, leg.r2, bodyUp)
+                            placeTapered(leg.shin, knee, hock, leg.r2 * 0.96, leg.r3, bodyUp)
+                            placeTapered(leg.hock, hock, foot, leg.r3 * 0.95, leg.r4, surfUp)
+
+                            local kneeFwd = (knee - hip).Unit - (hock - knee).Unit
+                            kneeFwd = kneeFwd.Magnitude > 1e-3 and kneeFwd.Unit or rootCF.LookVector
+                            placeSpikePyramid(leg.kneePlate, knee, knee + kneeFwd * (1.6 * s), leg.r2 * 0.75, bodyUp)
+
+                            local hockDir = (hock - knee).Unit - (foot - hock).Unit
+                            hockDir = hockDir.Magnitude > 1e-3 and hockDir.Unit or -fwd
+                            placeSpikePyramid(leg.hockSpur, hock, hock + hockDir * (1.35 * s), leg.r3 * 0.68, bodyUp)
+
+                            -- Paw & toes flex downward slightly during swing phase, then plant flat on stance
+                            local pawPitch = -ankleCurl * groundAmt
+                            local pawFwd = (fwd * cos(pawPitch) + surfUp * sin(pawPitch)).Unit
+                            local pawUp = right:Cross(pawFwd).Unit
+
+                            local pawBack = foot - pawFwd * (0.40 * s)
+                            local pawFront = foot + pawFwd * (1.55 * s) - pawUp * (0.12 * s)
+                            placeTapered(leg.paw, pawBack, pawFront, leg.r4 * 1.18, leg.r4 * 1.32, pawUp)
+
+                            local spreads = { -1.35, -0.45, 0.45, 1.35 }
+                            for c = 1, 4 do
+                                local sp = spreads[c]
+                                local toeDir = (pawFwd + right * (sp * 0.25)).Unit
+                                local toeBase = pawFront + right * (sp * 0.64 * s) - pawUp * (0.06 * s)
+                                local toeKnuckle = toeBase + toeDir * (1.35 * s) - pawUp * (0.10 * s)
+                                local talonTip = toeKnuckle + toeDir * (1.35 * s) - pawUp * (0.24 * s)
+                                placeTapered(leg.claws[c].toe, toeBase, toeKnuckle, 0.38 * s, 0.28 * s, pawUp)
+                                placeSpikePyramid(leg.claws[c].talon, toeKnuckle, talonTip, 0.30 * s, pawUp)
+                            end
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- Per-Frame Steering, Collision Resolution & Animation Step
+                        ----------------------------------------------------------------------
+                        local function stepDragon(dt, now)
+                            local root = playerRoot()
+                            if not root or not rig or not fl then return end
+                            local s, cfs = rig.s, rig.cfs
+                            local radius = clamp(tonumber(cfg.range) or 165, 80, 320)
+                            local height = clamp(tonumber(cfg.height) or 95, 50, 420)
+                            local groundModeOn = cfg.groundMode == true
+                            local speedBase = clamp(tonumber(cfg.speed) or 68, 30, 120)
+                            local walkSpeedBase = clamp(speedBase * 0.22, 7, 20)
+                            local rBody = 6.5 * s
+
+                            if (fl.pos - root.Position).Magnitude > radius * 6 then
+                                fl.pos = root.Position + V3(0, height + 24, radius * 0.55)
+                                fl.target, fl.nextWp, fl.tailReady = nil, 0, false
+                                fl.mode, fl.groundTarget = 'air', 0
+                            end
+
+                            local desired = fl.heading
+                            local turnRate = clamp(1.15 / sqrt(max(s, 0.3)), 0.45, 1.6)
+                            local wanderDist = 0
+
+                            if fl.mode == 'air' then
+                                local reach = 38 + 55 * s
+                                local toTarget = fl.target and (fl.target - fl.pos) or nil
+                                if not fl.target or now >= fl.nextWp or toTarget.Magnitude < reach
+                                    or (toTarget.Magnitude < reach * 3 and toTarget:Dot(fl.heading) < 0) then
+                                    chooseWaypoint()
+                                    toTarget = fl.target and (fl.target - fl.pos) or nil
+                                end
+                                if fl.target then
+                                    local dist = toTarget.Magnitude
+                                    desired = dist > 0.01 and (toTarget / dist) or fl.heading
+                                    local flat = V3(fl.pos.X - root.Position.X, 0, fl.pos.Z - root.Position.Z)
+                                    local over = clamp((flat.Magnitude - radius * 1.5) / (radius * 1.5), 0, 1)
+                                    if over > 0 and flat.Magnitude > 0.01 then
+                                        local home = V3(-flat.X, 0, -flat.Z).Unit
+                                        desired = desired * (1 - over) + home * over
+                                    end
+                                end
+
+                                local airLook = 32 * s + speedBase * 0.55
+                                local airHit = solidSpherecast(fl.pos, rBody * 1.15, fl.heading, airLook)
+                                if airHit then
+                                    local urgency = 1 - (airHit.Distance / airLook)
+                                    local steerAway = (airHit.Normal + UP * 0.85).Unit
+                                    desired = (desired * (1 - urgency * 0.85) + steerAway * (urgency * 0.85)).Unit
+                                end
+
+                                desired = V3(desired.X, clamp(desired.Y, -0.42, 0.52), desired.Z)
+                                desired = desired.Magnitude > 0.01 and desired.Unit or fl.heading
+                                fl.groundTarget = 0
+                                if groundModeOn and now >= fl.nextLandCheck then
+                                    local spot = findLandingSpot()
+                                    if spot then fl.mode, fl.landSpot = 'land', spot end
+                                    fl.nextLandCheck = now + 26 + math.random() * 20
+                                end
+                            elseif fl.mode == 'land' then
+                                local liveHit = groundRaycast(V3(fl.pos.X, fl.pos.Y + 40 * s, fl.pos.Z), 160 * s)
+                                local targetGroundY = liveHit and liveHit.Position.Y or fl.landSpot.Y
+                                local toSpot = V3(fl.landSpot.X - fl.pos.X, 0, fl.landSpot.Z - fl.pos.Z)
+                                local flatDist = toSpot.Magnitude
+                                local standY = targetGroundY + STAND_HEIGHT * s
+                                local approachY = standY + clamp(flatDist * 0.42, 0, 75 * s)
+                                local aim = V3(fl.landSpot.X, approachY, fl.landSpot.Z) - fl.pos
+                                desired = aim.Magnitude > 0.01 and aim.Unit or fl.heading
+
+                                local landLook = min(aim.Magnitude, 24 * s + 12)
+                                if landLook > 2 and solidSpherecast(fl.pos + V3(0, 2 * s, 0), rBody * 1.05, desired, landLook) then
+                                    fl.mode, fl.groundTarget = 'air', 0
+                                    fl.nextLandCheck = now + 10
+                                    chooseWaypoint()
+                                else
+                                    local dist3D = (V3(fl.landSpot.X, standY, fl.landSpot.Z) - fl.pos).Magnitude
+                                    fl.groundTarget = clamp(1 - dist3D / (32 * s + 16), 0, 1)
+
+                                    if flatDist < 5 * s + 3 and abs(fl.pos.Y - standY) < 1.3 * s + 0.6 then
+                                        local touchdownPos = V3(fl.pos.X, targetGroundY, fl.pos.Z)
+                                        if checkSpaceClearance(touchdownPos, s) then
+                                            fl.mode, fl.groundTarget = 'ground', 1
+                                            fl.groundY = targetGroundY
+                                            fl.pos = V3(fl.pos.X, standY, fl.pos.Z)
+                                            local flatH = V3(fl.heading.X, 0, fl.heading.Z)
+                                            if flatH.Magnitude > 1e-3 then fl.heading = flatH.Unit end
+                                            fl.wanderTarget, fl.nextWander = nil, 0
+                                            fl.groundUntil = now + 15 + math.random() * 16
+                                            fl.gaitPhase, fl.blockedTimer = 0, 0
+                                            fl.landImpactT = 0.35
+                                            -- v7: touchdown dust, settle pause, optional victory roar
+                                            fl.touchBurst = true
+                                            fl.walkCmd = 0
+                                            fl.justPaused = true
+                                            fl.pauseUntil = now + 1.2
+                                            if cfg.roar and math.random() < 0.65 then
+                                                fl.roarDelay = now + 0.45
+                                                fl.pauseUntil = now + 3.4
+                                            end
+                                        else
+                                            fl.mode, fl.groundTarget = 'air', 0
+                                            fl.nextLandCheck = now + 10
+                                            chooseWaypoint()
+                                        end
+                                    end
+                                end
+                            elseif fl.mode == 'ground' then
+                                fl.groundTarget = 1
+
+                                -- Wander / pause logic: walk to a point, stop, look around (maybe roar), pick another
+                                local idling = now < fl.pauseUntil
+                                if not idling then
+                                    if fl.justPaused then
+                                        fl.justPaused = false
+                                        fl.wanderTarget = nil
+                                    end
+                                    if not fl.wanderTarget or now >= fl.nextWander then
+                                        fl.wanderTarget = findWander(fl.landSpot, fl.pos, s) or fl.pos
+                                        fl.nextWander = now + 6 + math.random() * 8
+                                    else
+                                        local rd = V3(fl.wanderTarget.X - fl.pos.X, 0, fl.wanderTarget.Z - fl.pos.Z).Magnitude
+                                        if rd < 4.5 * s + 2 then
+                                            fl.pauseUntil = now + 1.6 + math.random() * 3.4
+                                            fl.justPaused = true
+                                            idling = true
+                                            if cfg.roar and not fl.roarT and math.random() < 0.55 then
+                                                fl.roarDelay = now + 0.5 + math.random() * 0.8
+                                            end
+                                        end
+                                    end
+                                end
+                                fl.idling = idling
+
+                                local flatH = V3(fl.heading.X, 0, fl.heading.Z)
+                                flatH = flatH.Magnitude > 1e-3 and flatH.Unit or V3(0, 0, -1)
+                                local toW = V3(0, 0, 0)
+                                if fl.wanderTarget and not idling then
+                                    toW = V3(fl.wanderTarget.X - fl.pos.X, 0, fl.wanderTarget.Z - fl.pos.Z)
+                                end
+                                wanderDist = toW.Magnitude
+                                desired = wanderDist > 0.5 and toW.Unit or flatH
+
+                                -- 5-Whisker Forward Wall & Narrow-Gap Avoidance
+                                local flatFwd = flatH
+                                local flatRight = flatFwd:Cross(UP).Unit
+                                local chestOrigin = V3(fl.pos.X, fl.groundY + 4.2 * s, fl.pos.Z)
+                                local shoulderOrigin = V3(fl.pos.X, fl.groundY + 8.4 * s, fl.pos.Z)
+                                local senseDist = rBody * 1.9 + walkSpeedBase * 0.55
+
+                                local whiskerAngles = { -0.88, -0.42, 0, 0.42, 0.88 }
+                                local avoidVec = V3(0, 0, 0)
+                                local frontBlocked = false
+
+                                for idx, ang in ipairs(whiskerAngles) do
+                                    local dir = (flatFwd * cos(ang) + flatRight * sin(ang)).Unit
+                                    local h1 = solidSpherecast(chestOrigin, rBody * 0.42, dir, senseDist)
+                                    local h2 = solidSpherecast(shoulderOrigin, rBody * 0.42, dir, senseDist)
+                                    local hit = h1
+                                    if h2 and (not hit or h2.Distance < hit.Distance) then hit = h2 end
+                                    if hit then
+                                        local weight = ((1 - hit.Distance / senseDist) ^ 1.4) * (idx == 3 and 1.6 or 1.0)
+                                        local nXZ = V3(hit.Normal.X, 0, hit.Normal.Z)
+                                        nXZ = nXZ.Magnitude > 1e-3 and nXZ.Unit or -dir
+                                        avoidVec = avoidVec + nXZ * weight
+                                        if idx >= 2 and idx <= 4 and hit.Distance < rBody * 1.45 then
+                                            frontBlocked = true
+                                        end
+                                    end
+                                end
+
+                                local leftHit = solidSpherecast(chestOrigin, rBody * 0.35, -flatRight, rBody * 1.65)
+                                local rightHit = solidSpherecast(chestOrigin, rBody * 0.35, flatRight, rBody * 1.65)
+                                local leftClear = leftHit and leftHit.Distance or (rBody * 1.65)
+                                local rightClear = rightHit and rightHit.Distance or (rBody * 1.65)
+                                if (leftClear + rightClear) < rBody * 2.35 then
+                                    frontBlocked = true
+                                    avoidVec = avoidVec - flatFwd * 1.8
+                                end
+
+                                if avoidVec.Magnitude > 0.05 then
+                                    local sideBias = (rightClear > leftClear) and flatRight or -flatRight
+                                    avoidVec = (avoidVec + sideBias * 0.55).Unit
+                                    desired = (desired * 0.25 + avoidVec * 0.75).Unit
+                                    if frontBlocked and now - fl.lastBlockedTurn > 1.2 then
+                                        fl.lastBlockedTurn = now
+                                        fl.wanderTarget = findWander(fl.pos + avoidVec * (18 * s), fl.pos, s)
+                                        fl.nextWander = now + 5
+                                    end
+                                end
+
+                                if frontBlocked then
+                                    fl.blockedTimer = fl.blockedTimer + dt
+                                else
+                                    fl.blockedTimer = max(0, fl.blockedTimer - dt * 2)
+                                end
+
+                                if now >= fl.groundUntil or fl.blockedTimer > 2.0 then
+                                    fl.mode, fl.groundTarget, fl.takeoffT = 'takeoff', 0, 0
+                                    fl.launched = false
+                                    fl.roarT, fl.roarDelay = nil, nil
+                                end
+                            else -- 'takeoff'
+                                fl.groundTarget = 0
+                                desired = V3(fl.heading.X, 0.28, fl.heading.Z).Unit
+                                fl.takeoffT = fl.takeoffT + dt
+                                if fl.takeoffT < 0.34 then
+                                    fl.crouchAmt = sin((fl.takeoffT / 0.34) * pi)
+                                else
+                                    fl.crouchAmt = 0
+                                    local launchT = clamp((fl.takeoffT - 0.34) / 1.4, 0, 1)
+                                    fl.pos = V3(fl.pos.X, fl.pos.Y + (18 * s + 9) * dt * (0.55 + 1.35 * launchT), fl.pos.Z)
+                                end
+                                if fl.takeoffT > 1.74 and fl.groundAmt < 0.08 then
+                                    fl.mode, fl.crouchAmt = 'air', 0
+                                    fl.nextLandCheck = now + 40 + math.random() * 30
+                                    chooseWaypoint()
+                                end
+                            end
+
+                            -- Damped Steering
+                            local effTurnRate = turnRate * (1 - 0.35 * fl.groundAmt)
+                            local ang = math.acos(clamp(fl.heading:Dot(desired), -1, 1))
+                            local newHeading = fl.heading
+                            if ang > 1e-3 then
+                                local k = min(1, (effTurnRate * dt) / ang)
+                                local mixed = fl.heading * (1 - k) + desired * k
+                                if mixed.Magnitude < 1e-3 then mixed = fl.heading:Cross(UP) end
+                                newHeading = mixed.Unit
+                            end
+                            local instYaw = fl.heading:Cross(newHeading).Y / max(dt, 1e-3)
+                            fl.yawRate = damp(fl.yawRate, instYaw, 6, dt)
+                            fl.heading = newHeading
+
+                            -- Glide / Dive / Wing-Fold Cycle
+                            if fl.mode == 'air' or fl.mode == 'land' then
+                                if now >= fl.nextGlide then
+                                    if fl.glideTarget == 0 and fl.heading.Y < 0.2 then
+                                        fl.glideTarget, fl.nextGlide = 1, now + 2.5 + math.random() * 3
+                                    else
+                                        fl.glideTarget, fl.nextGlide = 0, now + 5 + math.random() * 6
+                                    end
+                                end
+                                if fl.heading.Y > 0.25 then fl.glideTarget = 0 end
+                                if fl.heading.Y < -0.18 and fl.mode == 'air' then fl.glideTarget = 1 end
+                                -- Landing flare: stop gliding, brake with wing beats
+                                if fl.mode == 'land' and fl.groundTarget > 0.12 then fl.glideTarget = 0 end
+                            else
+                                fl.glideTarget = 1
+                            end
+                            fl.glide = damp(fl.glide, fl.glideTarget, 2.2, dt)
+                            local glide = fl.glide
+
+                            -- Movement, Wall Sliding, Depenetration & 4-Corner Terrain Plane
+                            local turnFrac = clamp(abs(fl.yawRate) / 1.2, 0, 1)
+                            local diveBoost = clamp(-fl.heading.Y * 0.45, 0, 0.25)
+                            local airSpeed = speedBase * (1 - 0.16 * turnFrac) * (1 + 0.08 * glide + diveBoost)
+                            local moveSpeed
+                            if fl.mode == 'air' then
+                                moveSpeed = airSpeed
+                            elseif fl.mode == 'land' then
+                                moveSpeed = airSpeed * (1 - 0.78 * fl.groundTarget)
+                            elseif fl.mode == 'ground' then
+                                -- Smooth acceleration/deceleration; slow down while turning to face the target
+                                local align = clamp((fl.heading:Dot(desired) - 0.15) / 0.85, 0, 1)
+                                local walkTarget = clamp(wanderDist * 1.15, 0, walkSpeedBase) * (1 - 0.35 * turnFrac) * (0.2 + 0.8 * align)
+                                local rate = walkTarget > fl.walkCmd and 1.6 or 3.2
+                                fl.walkCmd = damp(fl.walkCmd, walkTarget, rate, dt)
+                                moveSpeed = fl.walkCmd
+                            else
+                                moveSpeed = (fl.takeoffT > 0.34) and (airSpeed * 0.35) or 0
+                            end
+                            if fl.mode ~= 'ground' then fl.walkCmd = 0 end
+                            fl.speedNow = moveSpeed
+
+                            local actualHorizontalSpeed = 0
+                            local targetSlopePitch, targetSlopeRoll = 0, 0
+
+                            if fl.landImpactT and fl.landImpactT > 0 then
+                                fl.landImpactT = max(0, fl.landImpactT - dt)
+                            end
+                            local landDip = (fl.landImpactT and fl.landImpactT > 0) and (sin((fl.landImpactT / 0.35) * pi) * 1.35 * s) or 0
+
+                            if fl.mode == 'ground' then
+                                local flatFwd = V3(fl.heading.X, 0, fl.heading.Z)
+                                flatFwd = flatFwd.Magnitude > 1e-3 and flatFwd.Unit or V3(0, 0, -1)
+                                local flatRight = flatFwd:Cross(UP).Unit
+                                local stepVec = flatFwd * (moveSpeed * dt)
+
+                                local chestPos = V3(fl.pos.X, fl.groundY + 4.2 * s, fl.pos.Z)
+                                local shoulderPos = V3(fl.pos.X, fl.groundY + 8.4 * s, fl.pos.Z)
+
+                                if stepVec.Magnitude > 1e-4 then
+                                    local moveDir = stepVec.Unit
+                                    local sweepDist = stepVec.Magnitude + 0.35 * s
+                                    local wHit = solidSpherecast(chestPos, rBody * 0.90, moveDir, sweepDist)
+                                    local sHit = solidSpherecast(shoulderPos, rBody * 0.90, moveDir, sweepDist)
+                                    if sHit and (not wHit or sHit.Distance < wHit.Distance) then wHit = sHit end
+                                    if wHit then
+                                        local nXZ = V3(wHit.Normal.X, 0, wHit.Normal.Z)
+                                        if nXZ.Magnitude > 1e-3 then
+                                            nXZ = nXZ.Unit
+                                            local into = stepVec:Dot(nXZ)
+                                            if into < 0 then
+                                                stepVec = (stepVec - nXZ * into) * 0.65
+                                            end
+                                        end
+                                    end
+                                end
+
+                                local oldXZ = V3(fl.pos.X, 0, fl.pos.Z)
+                                fl.pos = fl.pos + stepVec
+
+                                local params = raycastParams()
+                                local pushOut = V3(0, 0, 0)
+                                local newChest = V3(fl.pos.X, fl.groundY + 4.2 * s, fl.pos.Z)
+                                local newShoulder = V3(fl.pos.X, fl.groundY + 8.4 * s, fl.pos.Z)
+                                for k = 1, 8 do
+                                    local angR = (k - 1) * (pi * 0.25)
+                                    local dirR = V3(cos(angR), 0, sin(angR))
+                                    local h1 = filteredRaycast(newChest, dirR, rBody * 0.94, params)
+                                    local h2 = filteredRaycast(newShoulder, dirR, rBody * 0.94, params)
+                                    local hit = h1
+                                    if h2 and (not hit or h2.Distance < hit.Distance) then hit = h2 end
+                                    if hit then
+                                        local pen = (rBody * 0.94) - hit.Distance
+                                        if pen > 0 then
+                                            local nXZ = V3(hit.Normal.X, 0, hit.Normal.Z)
+                                            nXZ = nXZ.Magnitude > 1e-3 and nXZ.Unit or -dirR
+                                            pushOut = pushOut + nXZ * pen
+                                        end
+                                    end
+                                end
+                                if pushOut.Magnitude > 0 then
+                                    fl.pos = fl.pos + pushOut
+                                end
+
+                                local movedDist = (V3(fl.pos.X, 0, fl.pos.Z) - oldXZ).Magnitude
+                                actualHorizontalSpeed = movedDist / max(dt, 1e-3)
+
+                                local flHit = groundRaycast(fl.pos + flatFwd * (6.2 * s) - flatRight * (3.4 * s) + V3(0, 20 * s, 0), 55 * s)
+                                local frHit = groundRaycast(fl.pos + flatFwd * (6.2 * s) + flatRight * (3.4 * s) + V3(0, 20 * s, 0), 55 * s)
+                                local hlHit = groundRaycast(fl.pos - flatFwd * (7.2 * s) - flatRight * (3.4 * s) + V3(0, 20 * s, 0), 55 * s)
+                                local hrHit = groundRaycast(fl.pos - flatFwd * (7.2 * s) + flatRight * (3.4 * s) + V3(0, 20 * s, 0), 55 * s)
+
+                                local fallbackY = fl.groundY
+                                local yFL = flHit and flHit.Position.Y or fallbackY
+                                local yFR = frHit and frHit.Position.Y or fallbackY
+                                local yHL = hlHit and hlHit.Position.Y or fallbackY
+                                local yHR = hrHit and hrHit.Position.Y or fallbackY
+
+                                local avgGroundY = (yFL + yFR + yHL + yHR) * 0.25
+                                fl.groundY = damp(fl.groundY, avgGroundY, 14, dt)
+
+                                local frontAvg = (yFL + yFR) * 0.5
+                                local hindAvg = (yHL + yHR) * 0.5
+                                local leftAvg = (yFL + yHL) * 0.5
+                                local rightAvg = (yFR + yHR) * 0.5
+
+                                targetSlopePitch = clamp(atan2(frontAvg - hindAvg, 13.4 * s), -0.34, 0.34)
+                                targetSlopeRoll = clamp(atan2(leftAvg - rightAvg, 6.8 * s), -0.22, 0.22)
+
+                                local crouchDrop = fl.crouchAmt * 1.9 * s + landDip
+                                fl.pos = V3(fl.pos.X, fl.groundY + STAND_HEIGHT * s - crouchDrop, fl.pos.Z)
+                            elseif fl.mode == 'takeoff' and fl.takeoffT <= 0.34 then
+                                fl.pos = V3(fl.pos.X, fl.groundY + STAND_HEIGHT * s - fl.crouchAmt * 2.1 * s, fl.pos.Z)
+                            elseif fl.mode ~= 'takeoff' then
+                                fl.pos = fl.pos + fl.heading * (moveSpeed * dt)
+                            end
+
+                            fl.walkSpeedSmoothed = damp(fl.walkSpeedSmoothed, actualHorizontalSpeed, 10, dt)
+                            fl.groundSlopePitch = damp(fl.groundSlopePitch, targetSlopePitch, 8, dt)
+                            fl.groundSlopeRoll = damp(fl.groundSlopeRoll, targetSlopeRoll, 8, dt)
+                            fl.groundAmt = damp(fl.groundAmt, fl.groundTarget, 3.2, dt)
+                            local groundAmt = fl.groundAmt
+
+                            -- Body Orientation & Wing Beat Kinematics
+                            local targetBank = clamp(fl.yawRate * 0.85, -0.55, 0.55) * (1 - groundAmt)
+                            fl.bank = damp(fl.bank, targetBank, 5, dt)
+                            fl.climb = damp(fl.climb, clamp(fl.heading.Y * 2.2, 0, 1) * (1 - groundAmt), 3.5, dt)
+                            fl.bendYaw = damp(fl.bendYaw, clamp(fl.yawRate * 0.55, -0.55, 0.55), 5, dt)
+
+                            -- v7: faster wingbeats with a quick power downstroke and slower recovery upstroke
+                            local flapRate = (4.2 + 2.6 * fl.climb) / (0.6 + 0.55 * s)
+                            flapRate = flapRate * (1 - 0.7 * glide) + 0.35 * glide
+                            flapRate = flapRate * (1 - 0.35 * sin(fl.flap))
+                            fl.flap = fl.flap + flapRate * dt
+                            local ampBase = (0.65 + 0.35 * (0.5 + 0.5 * sin(now * 0.37))) * (0.8 + 0.4 * fl.climb)
+                            local amp = ampBase * (1 - 0.82 * glide) + 0.12 * glide
+                            if fl.mode == 'takeoff' and fl.takeoffT > 0.25 then
+                                amp = max(amp, 1.25 + 0.35 * sin(fl.flap))
+                            end
+                            if fl.mode == 'land' and fl.groundTarget > 0.12 then
+                                amp = max(amp, 1.0 + 0.3 * fl.groundTarget)
+                            end
+
+                            -- Anti-slip gait phase advances strictly by actual ground distance moved
+                            local stepCycleDist = max(GAIT_STRIDE * s * 1.75, 1.0)
+                            local distStep = (fl.walkSpeedSmoothed * dt) / stepCycleDist
+                            fl.gaitPhase = (fl.gaitPhase + distStep) % 1
+                            local gaitPower = clamp(fl.walkSpeedSmoothed / (walkSpeedBase * 0.65 + 0.01), 0, 1)
+
+                            -- Fire breath & roar state machines (before pose math so roarAmt is available)
+                            local b = fl.breath
+                            if cfg.breath then
+                                if b.state == 'idle' then
+                                    if now >= b.nextAt then b.state, b.t = 'wind', 0 end
+                                elseif b.state == 'wind' then
+                                    b.t = b.t + dt
+                                    if b.t >= 1.0 then b.state, b.t = 'blow', 0 end
+                                else
+                                    b.t = b.t + dt
+                                    if b.t >= 2.4 then b.state, b.nextAt = 'idle', now + 9 + math.random() * 8 end
+                                end
+                            elseif b.state ~= 'idle' then
+                                b.state, b.nextAt = 'idle', now + 6
+                            end
+                            local blowing = b.state == 'blow'
+                            local breathTarget = (b.state == 'wind' and 0.6) or (blowing and 1) or 0
+                            b.amt = damp(b.amt, breathTarget, 7, dt)
+
+                            if fl.roarDelay and now >= fl.roarDelay and not fl.roarT and fl.mode == 'ground' then
+                                fl.roarT, fl.roarDelay = 0, nil
+                            end
+                            local roarTarget = 0
+                            if fl.roarT then
+                                fl.roarT = fl.roarT + dt
+                                local rt = fl.roarT
+                                roarTarget = smoothstep(rt / 0.45) * (1 - smoothstep((rt - 2.0) / 0.6))
+                                if rt > 2.7 then fl.roarT = nil end
+                            end
+                            fl.roarAmt = damp(fl.roarAmt, roarTarget, 9, dt)
+                            local roarAmt = fl.roarAmt * groundAmt
+
+                            -- Weighted vertical body bob: dips slightly on each foot plant, rises mid-stride
+                            local bobFly = sin(fl.flap - 0.72) * 1.35 * s * (1 - 0.8 * glide)
+                            local bobWalk = -cos(fl.gaitPhase * pi * 4) * 0.28 * s * gaitPower
+                            local bob = bobFly * (1 - groundAmt) + bobWalk * groundAmt
+                            local flarePitch = (fl.mode == 'land') and (0.28 * fl.groundTarget) or 0
+                            local rock = (0.035 * sin(fl.flap - 0.4) * (1 - glide) + flarePitch) * (1 - groundAmt)
+                                + fl.groundSlopePitch * groundAmt + roarAmt * 0.09
+                            local hipRoll = sin(fl.gaitPhase * pi * 2) * 0.042 * gaitPower * groundAmt
+                            local totalRoll = fl.bank + (fl.groundSlopeRoll + hipRoll) * groundAmt
+
+                            local flightPos = fl.pos + V3(0, bob, 0)
+                            local rootCF = CFrame.lookAt(flightPos, flightPos + fl.heading, UP) * CFA(rock, 0, totalRoll)
+
+                            -- Gaze tracking (glances toward player if nearby on ground, else scans)
+                            local idleLookAmt = groundAmt * (1 - gaitPower * 0.65)
+                            local targetHeadYaw = sin(now * 0.65) * 0.34 * idleLookAmt
+                            local targetHeadRoll = sin(now * 0.9 + 1.1) * 0.16 * idleLookAmt
+                            local toPlayer = root.Position - fl.pos
+                            if groundAmt > 0.5 and toPlayer.Magnitude < 65 * s + 35 then
+                                local localDir = rootCF:VectorToObjectSpace(toPlayer.Unit)
+                                targetHeadYaw = clamp(atan2(-localDir.X, -localDir.Z), -0.65, 0.65) * idleLookAmt
+                            end
+                            targetHeadRoll = targetHeadRoll + sin(now * 34) * 0.02 * roarAmt
+                            fl.headYawIdle = damp(fl.headYawIdle, targetHeadYaw, 3.8, dt)
+                            fl.headRollIdle = damp(fl.headRollIdle, targetHeadRoll, 3.8, dt)
+
+                            local pitchTarget = (b.state == 'wind' and 0.45) or (blowing and -0.10) or (sin(now * 0.8) * 0.08 * idleLookAmt)
+                            pitchTarget = pitchTarget + roarAmt * 0.55
+                            fl.headPitch = damp(fl.headPitch, pitchTarget, 6, dt)
+
+                            for _, e in ipairs(rig.static) do
+                                cfs[e.i] = rootCF * e.rel
+                            end
+
+                            ------------------------------------------------------------------
+                            -- Neck Kinematics (S-curve absorbs walk bob, leads smoothly into turns)
+                            ------------------------------------------------------------------
+                            local neckJoints, neckDirs = { [0] = NECK_BASE * s }, {}
+                            local walkNeckPitch = -cos(fl.gaitPhase * pi * 4) * 0.055 * gaitPower * groundAmt
+                            local bendYaw = fl.bendYaw + fl.headYawIdle * 0.65 + sin(now * 2.2) * 0.10 * b.amt
+                            local airNeckAmt = (1 - glide) * (1 - groundAmt)
+                            local yaw = 0
+                            for i = 1, NECK_N do
+                                local f = i / NECK_N
+                                yaw = yaw + bendYaw / NECK_N + sin(now * 0.9 - i * 0.35) * 0.018
+                                local pitch = NECK_PITCH[i] - fl.heading.Y * 0.35 * f + sin(now * 1.1 - i * 0.4) * 0.02
+                                    + (fl.headPitch + walkNeckPitch) * f * f
+                                    + sin(fl.flap - 1.2 - i * 0.45) * 0.045 * airNeckAmt
+                                    + roarAmt * 0.16 * sin(f * pi)
+                                neckDirs[i] = V3(-cos(pitch) * sin(yaw), sin(pitch), -cos(pitch) * cos(yaw))
+                                neckJoints[i] = neckJoints[i - 1] + neckDirs[i] * (NECK_SEG * s)
+                            end
+
+                            ------------------------------------------------------------------
+                            -- Head, Lofted Lower Jaw & Cheek Membranes
+                            ------------------------------------------------------------------
+                            local hb = neckJoints[NECK_N]
+                            local headCF = rootCF * CFrame.lookAt(hb, hb + neckDirs[NECK_N])
+                                * CFA(fl.headPitch * 0.5, fl.headYawIdle * 0.45, -fl.bank * 0.7 + fl.headRollIdle)
+                            local jawAng = -(0.06 + 0.03 * sin(now * 0.9) + b.amt * 0.64 + roarAmt * 0.80
+                                + sin(now * 30) * 0.045 * roarAmt)
+                            local hinge = JAW_HINGE * s
+                            local jawCF = headCF * CF(hinge) * CFA(jawAng, 0, 0) * CF(-hinge)
+
+                            for _, e in ipairs(rig.head) do
+                                cfs[e.i] = (e.jaw and jawCF or headCF) * e.rel
+                            end
+                            for _, e in ipairs(rig.headPyrs) do
+                                local frame = e.jaw and jawCF or headCF
+                                placeSpikePyramid(e.pyr, frame * e.base, frame * e.tip, e.r, frame.UpVector)
+                            end
+                            for _, e in ipairs(rig.headFrustums) do
+                                local frame = e.jaw and jawCF or headCF
+                                placeTapered(e.seg, frame * e.a, frame * e.b, e.r0, e.r1, frame.UpVector)
+                            end
+
+                            local jawRight, jawUp = jawCF.RightVector, jawCF.UpVector
+                            local jawRings = {}
+                            for idx, jst in ipairs(JAW_STATIONS) do
+                                local wPos = jawCF * V3(0, jst[2] * s, jst[1] * s)
+                                jawRings[idx] = ringVerts6(wPos, jawRight, jawUp, jst[3] * s, jst[4] * s, jst[5] * s)
+                            end
+                            for seg = 1, #jawRings - 1 do
+                                local rA, rB = jawRings[seg], jawRings[seg + 1]
+                                local quads = rig.jawQuads[seg]
+                                for q = 1, 6 do
+                                    local qNext = (q % 6) + 1
+                                    setQuad(quads[q], rA[q], rA[qNext], rB[qNext], rB[q])
+                                end
+                            end
+                            local lastJawRing = jawRings[#jawRings]
+                            local chinApex = jawCF * V3(0, -1.95 * s, -12.7 * s)
+                            for k = 1, 6 do
+                                local kNext = (k % 6) + 1
+                                setTri(rig.jawCap[k], lastJawRing[k], lastJawRing[kNext], chinApex)
+                            end
+
+                            for idx, sd in ipairs({ -1, 1 }) do
+                                local upperCorner = headCF * (V3(sd * 1.65, -0.65, -3.6) * s)
+                                local lowerCorner = jawCF * (V3(sd * 1.45, -1.55, -4.4) * s)
+                                local jawBack = jawCF * (V3(sd * 1.75, -1.45, -1.2) * s)
+                                setTri(rig.jawMembranes[idx], upperCorner, lowerCorner, jawBack)
+                            end
+
+                            ------------------------------------------------------------------
+                            -- Tail Follow-the-Leader Chain
+                            ------------------------------------------------------------------
+                            local segLen = TAIL_SEG * s
+                            local bodyBack = -rootCF.LookVector
+                            local hipPos = (rootCF * CF(0, 0.2 * s, 10.0 * s)).Position
+                            local tj, tr = fl.tj, fl.tr
+                            if not fl.tailReady then
+                                tj[0] = hipPos
+                                for i = 1, TAIL_N do
+                                    tj[i] = tj[i - 1] + bodyBack * segLen
+                                end
+                                fl.tailReady = true
+                            end
+                            tj[0] = hipPos
+                            local follow = 1 - exp(-10 * dt)
+                            for i = 1, TAIL_N do
+                                local prev, cur = tj[i - 1], tj[i]
+                                local dv0 = cur - prev
+                                local dirv = dv0.Magnitude > 1e-3 and dv0.Unit or bodyBack
+                                if i <= 3 then
+                                    local k = (4 - i) * 0.14
+                                    dirv = (dirv * (1 - k) + bodyBack * k).Unit
+                                end
+                                local blended = cur:Lerp(prev + dirv * segLen, follow)
+                                local dv = blended - prev
+                                tj[i] = prev + (dv.Magnitude > 1e-3 and dv.Unit or dirv) * segLen
+                            end
+                            local rightV, upV = rootCF.RightVector, rootCF.UpVector
+                            tr[0] = tj[0]
+                            for i = 1, TAIL_N do
+                                local f = i / TAIL_N
+                                local walkTailWave = sin(fl.gaitPhase * pi * 2 - i * 0.35 + pi) * 1.5 * f * s * gaitPower * groundAmt
+                                local idleTailWave = sin(now * 1.55 - i * 0.55) * 1.45 * f * s * (1 - 0.5 * gaitPower * groundAmt)
+                                -- v7: tail whips up/down in sync with the wing beats (travelling wave)
+                                local flapTail = sin(fl.flap - 0.9 - i * 0.5) * 0.9 * f * s * airNeckAmt
+                                tr[i] = tj[i]
+                                    + rightV * (idleTailWave + walkTailWave)
+                                    + upV * (sin(now * 1.25 - i * 0.46) * 0.85 * f * s + flapTail)
+                            end
+
+                            ------------------------------------------------------------------
+                            -- Unified 35-Station Continuous 8-Ring Skin Hull & Armored Carapace
+                            ------------------------------------------------------------------
+                            local stations = {}
+                            local chestBreath = 1 + 0.038 * sin(now * 1.8) + 0.07 * b.amt + 0.09 * roarAmt
+                            local headRight, headUp = headCF.RightVector, headCF.UpVector
+
+                            for _, hst in ipairs(HEAD_STATIONS) do
+                                stations[#stations + 1] = {
+                                    pos = headCF * V3(0, hst[2] * s, hst[1] * s),
+                                    right = headRight, up = headUp,
+                                    rx = hst[3] * s, ryTop = hst[4] * s, ryBot = hst[5] * s,
+                                }
+                            end
+
+                            for k = NECK_N, 1, -1 do
+                                local f = (k - 1) / (NECK_N - 1)
+                                local wPos = rootCF * neckJoints[k]
+                                local wDir = rootCF:VectorToWorldSpace(neckDirs[k]).Unit
+                                local wRight = wDir:Cross(upV)
+                                wRight = wRight.Magnitude > 1e-3 and wRight.Unit or rightV
+                                local wUp = wRight:Cross(wDir).Unit
+                                stations[#stations + 1] = {
+                                    pos = wPos, right = wRight, up = wUp,
+                                    rx = (4.2 - 1.85 * f ^ 0.85) * s,
+                                    ryTop = (3.9 - 1.95 * f ^ 0.85) * s,
+                                    ryBot = (3.8 - 2.15 * f ^ 0.85) * s,
+                                }
+                            end
+
+                            for idx, st in ipairs(TORSO_STATIONS) do
+                                local z, rx0, ryT0, ryB0 = st[1], st[2], st[3], st[4]
+                                local turnOffset = -fl.bendYaw * (z * z * 0.014) * s
+                                -- Out-of-phase serpentine walk flex (shoulders sway opposite to hips)
+                                local walkFlex = sin(fl.gaitPhase * pi * 2) * (z * 0.055) * s * gaitPower * groundAmt
+                                -- v7: wingbeat ripple travelling down the spine in flight
+                                local airWave = sin(fl.flap - z * 0.11 + 0.6) * 0.30 * s * (1 - 0.7 * glide) * (1 - groundAmt)
+                                local ribScale = (idx >= 2 and idx <= 4) and chestBreath or 1.0
+                                stations[#stations + 1] = {
+                                    pos = rootCF * V3(turnOffset + walkFlex, airWave, z * s),
+                                    right = rightV, up = upV,
+                                    rx = rx0 * s * ribScale, ryTop = ryT0 * s * ribScale, ryBot = ryB0 * s * ribScale,
+                                }
+                            end
+
+                            for i = 1, TAIL_N do
+                                local f = i / TAIL_N
+                                local taper = (1 - f) ^ 0.88
+                                local prev, cur = tr[i - 1], tr[i]
+                                local segDir = (prev - cur).Magnitude > 1e-3 and (prev - cur).Unit or -bodyBack
+                                local tRight = segDir:Cross(upV)
+                                tRight = tRight.Magnitude > 1e-3 and tRight.Unit or rightV
+                                local tUp = tRight:Cross(segDir).Unit
+                                stations[#stations + 1] = {
+                                    pos = cur, right = tRight, up = tUp,
+                                    rx = max(0.24, 3.1 * taper) * s,
+                                    ryTop = max(0.24, 2.95 * taper) * s,
+                                    ryBot = max(0.20, 2.55 * taper) * s,
+                                }
+                            end
+
+                            local rings = {}
+                            for idx, st in ipairs(stations) do
+                                rings[idx] = ringVerts8(st.pos, st.right, st.up, st.rx, st.ryTop, st.ryBot)
+                            end
+                            for seg = 1, #rings - 1 do
+                                local rA, rB = rings[seg], rings[seg + 1]
+                                local quads = rig.skinQuads[seg]
+                                for q = 1, 8 do
+                                    local qNext = (q % 8) + 1
+                                    setQuad(quads[q], rA[q], rA[qNext], rB[qNext], rB[q])
+                                end
+                            end
+
+                            -- Position overlapping armored carapace scale plates + contrasting scale trim + belly scutes
+                            for _, ap in ipairs(rig.carapacePlates) do
+                                local iA = ap.station
+                                local iB = min(iA + 1, #stations)
+                                local stA, stB = stations[iA], stations[iB]
+                                local rA, rB = rings[iA], rings[iB]
+                                local backDir = (stB.pos - stA.pos)
+                                backDir = backDir.Magnitude > 1e-3 and backDir.Unit or bodyBack
+                                local nUp = (stA.up + stB.up).Unit
+                                local nRight = (stA.right + stB.right).Unit
+
+                                -- Shingle overlap: rear edge flares slightly outward over the next segment
+                                local liftFront = nUp * (0.14 * s)
+                                local liftRear = nUp * (0.34 * s) + backDir * (0.45 * s)
+                                local trimRear = nUp * (0.38 * s) + backDir * (0.72 * s)
+
+                                local dA8, dA2 = rA[8] + liftFront, rA[2] + liftFront
+                                local dB8, dB2 = rB[8] + liftRear, rB[2] + liftRear
+                                local dT8, dT2 = rB[8] + trimRear, rB[2] + trimRear
+                                setQuad(ap.dorsal, dA8, dA2, dB2, dB8)
+                                setQuad(ap.trimTop, dB8, dB2, dT2, dT8)
+
+                                local rLiftF = (nRight * 0.85 + nUp * 0.25).Unit * (0.14 * s)
+                                local rLiftR = (nRight * 0.85 + nUp * 0.25).Unit * (0.34 * s) + backDir * (0.42 * s)
+                                local rTrimR = (nRight * 0.85 + nUp * 0.25).Unit * (0.38 * s) + backDir * (0.68 * s)
+                                setQuad(ap.flankR, rA[2] + rLiftF, rA[3] + rLiftF, rB[3] + rLiftR, rB[2] + rLiftR)
+                                setQuad(ap.trimR, rB[2] + rLiftR, rB[3] + rLiftR, rB[3] + rTrimR, rB[2] + rTrimR)
+
+                                local lLiftF = (-nRight * 0.85 + nUp * 0.25).Unit * (0.14 * s)
+                                local lLiftR = (-nRight * 0.85 + nUp * 0.25).Unit * (0.34 * s) + backDir * (0.42 * s)
+                                local lTrimR = (-nRight * 0.85 + nUp * 0.25).Unit * (0.38 * s) + backDir * (0.68 * s)
+                                setQuad(ap.flankL, rA[7] + lLiftF, rA[8] + lLiftF, rB[8] + lLiftR, rB[7] + lLiftR)
+                                setQuad(ap.trimL, rB[7] + lLiftR, rB[8] + lLiftR, rB[8] + lTrimR, rB[7] + lTrimR)
+                            end
+
+                            for _, bs in ipairs(rig.bellyScutes) do
+                                local iA = bs.station
+                                local iB = min(iA + 1, #stations)
+                                local stA, stB = stations[iA], stations[iB]
+                                local rA, rB = rings[iA], rings[iB]
+                                local backDir = (stB.pos - stA.pos)
+                                backDir = backDir.Magnitude > 1e-3 and backDir.Unit or bodyBack
+                                local nDown = -(stA.up + stB.up).Unit
+                                local bDropF = nDown * (0.12 * s)
+                                local bDropR = nDown * (0.28 * s) + backDir * (0.35 * s)
+                                setQuad(bs.scute, rA[4] + bDropF, rA[6] + bDropF, rB[6] + bDropR, rB[4] + bDropR)
+                            end
+
+                            -- v7: raised shard fins along both upper ribs
+                            for _, kf in ipairs(rig.keels) do
+                                local iA = kf.station
+                                local iB = min(iA + 1, #stations)
+                                local stA, stB = stations[iA], stations[iB]
+                                local rA, rB = rings[iA], rings[iB]
+                                local backDir = (stB.pos - stA.pos)
+                                backDir = backDir.Magnitude > 1e-3 and backDir.Unit or bodyBack
+                                local nUp = (stA.up + stB.up).Unit
+                                local nRight = (stA.right + stB.right).Unit
+                                local rTip = (rA[2] + rB[2]) * 0.5 + nUp * kf.h + nRight * (0.25 * s) + backDir * (0.7 * s)
+                                setTri(kf.r, rA[2], rB[2], rTip)
+                                local lTip = (rA[8] + rB[8]) * 0.5 + nUp * kf.h - nRight * (0.25 * s) + backDir * (0.7 * s)
+                                setTri(kf.l, rA[8], rB[8], lTip)
+                            end
+
+                            local firstRing = rings[1]
+                            local snoutApex = headCF * V3(0, -0.35 * s, -13.6 * s)
+                            for k = 1, 8 do
+                                local kNext = (k % 8) + 1
+                                setTri(rig.snoutCap[k], firstRing[kNext], firstRing[k], snoutApex)
+                            end
+
+                            local lastRing = rings[#rings]
+                            local tipA, tipB = tr[TAIL_N - 1], tr[TAIL_N]
+                            local tipDir = (tipB - tipA).Magnitude > 0.01 and (tipB - tipA).Unit or bodyBack
+                            local tailApex = tipB + tipDir * (3.6 * s)
+                            for k = 1, 8 do
+                                local kNext = (k % 8) + 1
+                                setTri(rig.tailCap[k], lastRing[k], lastRing[kNext], tailApex)
+                            end
+
+                            for _, sp in ipairs(rig.dorsalSpines) do
+                                local iA = sp.station
+                                local iB = min(iA + 1, #stations)
+                                local stA, stB = stations[iA], stations[iB]
+                                local crest = (rings[iA][1] + rings[iB][1]) * 0.5
+                                local backDir = stB.pos - stA.pos
+                                backDir = backDir.Magnitude > 1e-3 and backDir.Unit or bodyBack
+                                local spUp = (stA.up + stB.up).Unit
+                                cfs[sp.i] = CFrame.lookAt(crest + spUp * (sp.h * 0.52), crest + spUp * (sp.h * 0.52) - backDir, spUp)
+                            end
+
+                            local tipRight = tipDir:Cross(UP)
+                            tipRight = tipRight.Magnitude > 0.01 and tipRight.Unit or rightV
+                            local tipUp = tipRight:Cross(tipDir).Unit
+                            local fb = tipB - tipDir * (1.2 * s)
+                            setTri(rig.tailFin[1], fb + tipDir * (6.2 * s), fb - tipDir * (1.5 * s) + tipRight * (3.6 * s), fb)
+                            setTri(rig.tailFin[2], fb + tipDir * (6.2 * s), fb, fb - tipDir * (1.5 * s) - tipRight * (3.6 * s))
+                            setTri(rig.tailFin[3], fb + tipDir * (5.2 * s), fb - tipDir * (1.2 * s) + tipUp * (2.5 * s), fb)
+                            setTri(rig.tailFin[4], fb + tipDir * (5.2 * s), fb, fb - tipDir * (1.2 * s) - tipUp * (2.5 * s))
+
+                            ------------------------------------------------------------------
+                            -- Legs & Wings
+                            ------------------------------------------------------------------
+                            local flightSwing = sin(fl.flap - 1.0) * (1 - 0.6 * glide)
+                            local stride = GAIT_STRIDE * s * gaitPower
+                            local lift = GAIT_LIFT * s * gaitPower
+                            for _, leg in ipairs(rig.legs) do
+                                updateLeg(leg, rootCF, s, flightSwing, groundAmt, fl.gaitPhase, stride, lift, dt)
+                            end
+
+                            local wingTuck = groundAmt
+                            if fl.mode == 'takeoff' and fl.takeoffT > 0.15 then
+                                wingTuck = max(0, groundAmt * (1 - (fl.takeoffT - 0.15) * 3.5))
+                            end
+                            -- v7: keep wings spread during the landing flare; fold only right at touchdown
+                            if fl.mode == 'land' then
+                                wingTuck = groundAmt * groundAmt
+                            end
+                            -- v7: roar flares the wings open
+                            wingTuck = wingTuck * (1 - 0.7 * roarAmt)
+
+                            for _, sd in ipairs({ -1, 1 }) do
+                                local wg = rig.wings[sd]
+                                if wg then
+                                    local wingAmp = amp * (1 + sd * fl.bank * 0.5) * (1 - groundAmt)
+                                        + 0.045 * groundAmt * (1 + 0.5 * sin(now * 0.6 + sd))
+                                        + 0.22 * roarAmt * (0.6 + 0.4 * sin(now * 7 + sd))
+                                    local wingGlide = glide * (1 - groundAmt) + groundAmt
+                                    if fl.mode == 'takeoff' and fl.takeoffT > 0.25 then wingGlide = 0 end
+                                    if fl.mode == 'land' and fl.groundTarget > 0.12 then
+                                        wingGlide = glide * (1 - fl.groundTarget * fl.groundTarget)
+                                    end
+                                    updateWing(wg, fl.flap, wingAmp, wingGlide, wingTuck, rootCF, s)
+                                end
+                            end
+
+                            ------------------------------------------------------------------
+                            -- Breath Effects, Dust & Single BulkMoveTo Commit
+                            ------------------------------------------------------------------
+                            local fx = rig.fx
+                            if fx then
+                                local sp = fl.speedNow
+                                if fx.fire.Enabled ~= blowing then
+                                    fx.fire.Enabled, fx.smoke.Enabled, fx.sparks.Enabled = blowing, blowing, blowing
+                                end
+                                if blowing then
+                                    fx.fire.Speed = NumberRange.new(sp + 40, sp + 62)
+                                    fx.smoke.Speed = NumberRange.new(sp + 12, sp + 26)
+                                    fx.sparks.Speed = NumberRange.new(sp + 30, sp + 80)
+                                end
+                                local lightOn = b.amt > 0.03
+                                fx.light.Enabled = lightOn
+                                if lightOn then
+                                    fx.light.Brightness = (blowing and (3.2 + math.random() * 1.6)) or (b.amt * 1.4)
+                                end
+                                local g = clamp(cfg.glow, 0, 1)
+                                rig.mouthGlow.Transparency = 1 - clamp(math.max(b.amt, roarAmt * 0.6) * (0.5 + g), 0, 1)
+                            end
+
+                            local dust, dustPart = rig.dust, rig.dustPart
+                            if dust and dustPart then
+                                -- Touchdown impact burst
+                                if fl.touchBurst then
+                                    fl.touchBurst = false
+                                    dustPart.CFrame = CF(fl.pos.X, fl.groundY + 0.4, fl.pos.Z)
+                                    dust:Emit(18)
+                                end
+                                -- Launch burst
+                                if fl.mode == 'takeoff' and fl.takeoffT >= 0.34 and not fl.launched then
+                                    fl.launched = true
+                                    dustPart.CFrame = CF(fl.pos.X, fl.groundY + 0.4, fl.pos.Z)
+                                    dust:Emit(22)
+                                end
+                                -- Wing downwash while low over the ground
+                                local ref
+                                if fl.mode == 'takeoff' then
+                                    ref = fl.groundY
+                                elseif fl.mode == 'land' and fl.landSpot then
+                                    ref = fl.landSpot.Y
+                                end
+                                if ref then
+                                    local h = fl.pos.Y - ref
+                                    local reach = 24 * s + 6
+                                    local flapping = (fl.mode == 'takeoff' and fl.takeoffT > 0.3)
+                                        or (fl.mode == 'land' and fl.groundTarget > 0.1)
+                                    if flapping and h < reach and h > -2 then
+                                        fl.dustAcc = fl.dustAcc + dt * (40 * (1 - h / reach))
+                                        if fl.dustAcc >= 1 then
+                                            local n = math.floor(fl.dustAcc)
+                                            fl.dustAcc = fl.dustAcc - n
+                                            dustPart.CFrame = CF(fl.pos.X, ref + 0.4, fl.pos.Z)
+                                            dust:Emit(min(n, 6))
+                                        end
+                                    end
+                                end
+                            end
+
+                            if not model.Parent then
+                                for i, part in ipairs(rig.parts) do part.CFrame = cfs[i] end
+                                model.Parent = workspace
+                            elseif rig.noBulk then
+                                for i, part in ipairs(rig.parts) do part.CFrame = cfs[i] end
+                            else
+                                local ok = pcall(workspace.BulkMoveTo, workspace, rig.parts, cfs, Enum.BulkMoveMode.FireCFrameChanged)
+                                if not ok then rig.noBulk = true end
+                            end
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- Enable / Disable / Rebuild
+                        ----------------------------------------------------------------------
+                        local function rebuildKeepingPose()
+                            if not cfg.enabled then return end
+                            if not buildDragon() then
+                                cfg.enabled = false
+                                destroyDragon()
+                                return
+                            end
+                            if fl then fl.tailReady = false end
+                            pcall(stepDragon, 1 / 60, os.clock())
+                        end
+
+                        local function scheduleRebuild(delay)
+                            rebuildToken = rebuildToken + 1
+                            local token = rebuildToken
+                            task.delay(delay, function()
+                                if token == rebuildToken and cfg.enabled then rebuildKeepingPose() end
+                            end)
+                        end
+
+                        local function setDragonEnabled(value)
+                            value = value == true
+                            if cfg.enabled == value then return end
+                            cfg.enabled = value
+                            if not value then
+                                destroyDragon()
+                                return
+                            end
+                            if not spawnFlight() or not buildDragon() then
+                                cfg.enabled = false
+                                destroyDragon()
+                                return
+                            end
+                            local okFirst, errFirst = pcall(stepDragon, 1 / 60, os.clock())
+                            if not okFirst then warn('[Fantasy Dragon] first frame error: ' .. tostring(errFirst)) end
+                            connection = runService.Heartbeat:Connect(function(dt)
+                                if not cfg.enabled then return end
+                                if not model or not model.Parent then
+                                    cfg.enabled = false
+                                    destroyDragon()
+                                    return
+                                end
+                                local okStep, errStep = pcall(stepDragon, clamp(tonumber(dt) or (1 / 60), 0.004, 0.1), os.clock())
+                                if not okStep and not warned then
+                                    warned = true
+                                    warn('[Fantasy Dragon] update error: ' .. tostring(errStep))
+                                end
+                            end)
+                        end
+
+                        ----------------------------------------------------------------------
+                        -- UI
+                        ----------------------------------------------------------------------
+                        local dragonToggle = addToggle(dragonBox, 'DE_FantasyDragon', {
+                            Text = 'Fantasy Dragon', Default = false,
+                            Tooltip = 'A local-only dragon that patrols the map: wing beats, glides, fire breath, and (optionally) lands to walk around and roar.',
+                            Callback = setDragonEnabled,
+                        })
+                        local dragonSettings = dragonBox:AddDependencyBox()
+                        local sizeSlider = addSlider(dragonSettings, 'DE_DragonSize', {
+                            Text = 'Dragon Size', Default = 0.8, Min = 0.2, Max = 2.0, Rounding = 1, Suffix = 'x',
+                            Callback = function(value)
+                                cfg.scale = clamp(tonumber(value) or cfg.scale, 0.2, 2.0)
+                                scheduleRebuild(0.2)
+                            end,
+                        })
+                        local glowSlider = addSlider(dragonSettings, 'DE_DragonGlow', {
+                            Text = 'Glow', Default = 45, Min = 0, Max = 100, Suffix = '%',
+                            Callback = function(value)
+                                cfg.glow = clamp((tonumber(value) or 45) / 100, 0, 1)
+                                applyGlow()
+                            end,
+                        })
+                        local rangeSlider = addSlider(dragonSettings, 'DE_DragonFlightRange', {
+                            Text = 'Flight Range', Default = 165, Min = 80, Max = 500, Suffix = ' studs',
+                            Callback = function(value) cfg.range = tonumber(value) or cfg.range end,
+                        })
+                        local heightSlider = addSlider(dragonSettings, 'DE_DragonFlightHeight', {
+                            Text = 'Flight Height', Default = 95, Min = 50, Max = 420, Suffix = ' studs',
+                            Callback = function(value) cfg.height = tonumber(value) or cfg.height end,
+                        })
+                        local speedSlider = addSlider(dragonSettings, 'DE_DragonFlightSpeed', {
+                            Text = 'Flight Speed', Default = 68, Min = 30, Max = 120, Suffix = ' studs/s',
+                            Callback = function(value) cfg.speed = tonumber(value) or cfg.speed end,
+                        })
+                        local breathToggle = addToggle(dragonSettings, 'DE_DragonBreath', {
+                            Text = 'Fire Breath', Default = true,
+                            Tooltip = 'Every 9-17 seconds the dragon rears its head and breathes.',
+                            Callback = function(value) cfg.breath = value == true end,
+                        })
+                        local roarToggle = addToggle(dragonSettings, 'DE_DragonRoar', {
+                            Text = 'Idle Roars', Default = true,
+                            Tooltip = 'On the ground the dragon pauses to look around and sometimes rears up and roars with its wings flared.',
+                            Callback = function(value) cfg.roar = value == true end,
+                        })
+                        local groundToggle = addToggle(dragonSettings, 'DE_DragonGroundWalk', {
+                            Text = 'Ground Walking', Default = true,
+                            Tooltip = 'Every so often the dragon lands on nearby flat ground, walks around, then takes back off.',
+                            Callback = function(value) cfg.groundMode = value == true end,
+                        })
+                        local themeDropdown
+                        pcall(function()
+                            themeDropdown = dragonSettings:AddDropdown('DE_DragonTheme', {
+                                Values = THEME_NAMES, Default = 1, Multi = false, Text = 'Theme',
+                                Callback = function(value)
+                                    if THEMES[value] and value ~= cfg.theme then
+                                        cfg.theme = value
+                                        scheduleRebuild(0.1)
+                                    end
+                                end,
+                            })
+                        end)
+                        dragonSettings:SetupDependencies({ { dragonToggle, true } })
+
+                        if sizeSlider and tonumber(sizeSlider.Value) then cfg.scale = clamp(tonumber(sizeSlider.Value), 0.2, 2.0) end
+                        if glowSlider and tonumber(glowSlider.Value) then cfg.glow = clamp(tonumber(glowSlider.Value) / 100, 0, 1) end
+                        if rangeSlider and tonumber(rangeSlider.Value) then cfg.range = tonumber(rangeSlider.Value) end
+                        if heightSlider and tonumber(heightSlider.Value) then cfg.height = tonumber(heightSlider.Value) end
+                        if speedSlider and tonumber(speedSlider.Value) then cfg.speed = tonumber(speedSlider.Value) end
+                        if breathToggle and breathToggle.Value ~= nil then cfg.breath = breathToggle.Value == true end
+                        if roarToggle and roarToggle.Value ~= nil then cfg.roar = roarToggle.Value == true end
+                        if groundToggle and groundToggle.Value ~= nil then cfg.groundMode = groundToggle.Value == true end
+                        if themeDropdown and THEMES[themeDropdown.Value] then cfg.theme = themeDropdown.Value end
+                        if dragonToggle and dragonToggle.Value == true then task.defer(setDragonEnabled, true) end
+
+                        onCleanup(function()
+                            cfg.enabled = false
+                            destroyDragon()
+                        end)
+                        if type(library) == 'table' and typeof(library.ScreenGui) == 'Instance' then
+                            local destroyConnection = library.ScreenGui.Destroying:Connect(function()
+                                cfg.enabled = false
+                                destroyDragon()
+                            end)
+                            onCleanup(function()
+                                if destroyConnection then destroyConnection:Disconnect() end
+                            end)
+                        end
+                        rawset(genv, '__MUE_FANTASY_DRAGON_SET', setDragonEnabled)
+                        onCleanup(function() rawset(genv, '__MUE_FANTASY_DRAGON_SET', nil) end)
+                    end)
+                    if not dragonSetupOk then warn('[Fantasy Dragon] Setup failed: ' .. tostring(dragonSetupError)) end
 
                     local function placeGroupboxAbove(tab, groupbox, needle)
                         pcall(function()
@@ -498711,8 +501148,8 @@ if not __mue_addon_ok then
 end
 
 -- AutoLoad / Silent Load: the executor launcher always reads this exact build's
--- source file. For loadstring-based installs, an explicit __UE_AUTOLOAD_SOURCE_URL
--- must be provided; there is deliberately no implicit fallback to an old URL.
+-- source file. For loadstring-based installs, the configured project URL is used by default.
+-- An explicit __UE_AUTOLOAD_SOURCE_URL may override it.
 do
     local function __mue_env()
         if type(getgenv) == 'function' then
@@ -498775,26 +501212,30 @@ do
             'if game.GameId ~= 6035872082 then return end',
             'local env = (type(getgenv) == "function" and getgenv()) or _G',
             'local jobKey = tostring(game.PlaceId) .. ":" .. tostring(game.JobId)',
-            'if env.__UE_AUTOLOAD_JOB == jobKey then return end',
+            'if env.__UE_AUTOLOAD_JOB == jobKey or env.__UE_AUTOLOAD_BUSY == jobKey then return end',
             'local enabled = false',
             'pcall(function() enabled = type(isfile) == "function" and isfile(' .. string.format('%q', __mue_autoload_marker) .. ') == true and type(readfile) == "function" and readfile(' .. string.format('%q', __mue_autoload_marker) .. ') == ' .. string.format('%q', expectedToken) .. ' end)',
             'if not enabled then return end',
-            'local silent = false',
-            'pcall(function() silent = type(isfile) == "function" and isfile(' .. string.format('%q', __mue_silent_marker) .. ') == true and type(readfile) == "function" and readfile(' .. string.format('%q', __mue_silent_marker) .. ') == "1" end)',
-            'env.__UE_SILENT_LOAD = silent',
-            sourceIdentityLine,
-            'env.__UE_AUTOLOAD_LAUNCHING = true',
-            'local source = ' .. sourceExpr,
-            'assert(type(source) == "string" and #source > 0, "AutoLoad source is empty")',
-            'local fn, compileError = loadstring(source)',
-            'assert(type(fn) == "function", compileError or "AutoLoad compile failed")',
-            'local ok, result = pcall(fn)',
+            'env.__UE_AUTOLOAD_BUSY = jobKey',
+            'local ok, result = pcall(function()',
+            '    local silent = false',
+            '    pcall(function() silent = type(isfile) == "function" and isfile(' .. string.format('%q', __mue_silent_marker) .. ') == true and type(readfile) == "function" and readfile(' .. string.format('%q', __mue_silent_marker) .. ') == "1" end)',
+            '    env.__UE_SILENT_LOAD = silent',
+            '    ' .. sourceIdentityLine:gsub("\n", "\n    "),
+            '    env.__UE_AUTOLOAD_LAUNCHING = true',
+            '    local source = ' .. sourceExpr,
+            '    assert(type(source) == "string" and #source > 0, "AutoLoad source is empty")',
+            '    local fn, compileError = loadstring(source)',
+            '    assert(type(fn) == "function", compileError or "AutoLoad compile failed")',
+            '    return fn()',
+            'end)',
             'env.__UE_AUTOLOAD_LAUNCHING = false',
+            'env.__UE_AUTOLOAD_BUSY = nil',
             'env.__UE_AUTOLOAD_LAUNCH_SOURCE_PATH = nil',
             'env.__UE_AUTOLOAD_LAUNCH_SOURCE_URL = nil',
             'if not ok then error(result, 0) end',
             'if type(result) == "table" and result.status == "error" then error(result.error or "AutoLoad execution failed", 0) end',
-            'if type(result) ~= "table" or result.build ~= "v8-loadstring-autoload" then error("AutoLoad loaded an unexpected or already-running build", 0) end',
+            'if type(result) ~= "table" or result.build ~= "v9-session-cleanup" then error("AutoLoad loaded an unexpected or already-running build", 0) end',
             'env.__UE_AUTOLOAD_JOB = jobKey',
             'return result',
         }, '\n')
