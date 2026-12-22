@@ -494369,6 +494369,192 @@ local function __yokai_install_native_firerate()
         return data.AttackCooldown ~= nil and data.ShootCooldown == nil
     end
 
+    -- The game performs melee acquisition through WorldRoot queries. Item data and
+    -- replicated Tool geometry are not consulted by every weapon controller, so extend
+    -- those queries while a confirmed melee Tool is equipped.
+    local meleeRangeHookState = rawget(sharedEnv, '__YOKAI_MELEE_QUERY_STATE_V2')
+    if type(meleeRangeHookState) ~= 'table' then
+        meleeRangeHookState = {
+            active = true,
+            value = 1,
+            installed = false,
+            cachedTool = nil,
+            toolCheckAt = 0,
+            queryHits = 0,
+            lastMethod = nil,
+        }
+        rawset(sharedEnv, '__YOKAI_MELEE_QUERY_STATE_V2', meleeRangeHookState)
+    else
+        meleeRangeHookState.active = true
+    end
+
+    local meleeNameTokens = {
+        'melee', 'knife', 'sword', 'blade', 'dagger', 'katana', 'bat', 'fist',
+        'scythe', 'machete', 'karambit', 'kunai', 'tanto', 'cleaver', 'shiv', 'kukri',
+        'axe', 'hammer', 'club', 'crowbar', 'spear', 'staff', 'wrench', 'shovel', 'pickaxe',
+    }
+    local function nameLooksMelee(value)
+        local lowered = string.lower(tostring(value or ''))
+        for _, token in ipairs(meleeNameTokens) do
+            if string.find(lowered, token, 1, true) then return true end
+        end
+        return false
+    end
+    local function itemDataForTool(tool)
+        if not tool then return nil end
+        local direct = itemsOrError[tool.Name]
+        if type(direct) == 'table' then return direct end
+        for itemName, data in pairs(itemsOrError) do
+            if type(data) == 'table' and (
+                tostring(itemName) == tool.Name
+                or tostring(data.Name or '') == tool.Name
+                or tostring(data.DisplayName or '') == tool.Name
+            ) then
+                return data
+            end
+        end
+    end
+    local function equippedMeleeTool()
+        local now = os.clock()
+        local cached = meleeRangeHookState.cachedTool
+        if now < (meleeRangeHookState.toolCheckAt or 0)
+            and typeof(cached) == 'Instance' and cached.Parent
+        then
+            return cached
+        end
+        meleeRangeHookState.toolCheckAt = now + 0.08
+        local player = game:GetService('Players').LocalPlayer
+        local character = player and player.Character
+        meleeRangeHookState.cachedTool = nil
+        if not character then return nil end
+        for _, child in ipairs(character:GetChildren()) do
+            if child:IsA('Tool') or child:IsA('Model') or child:IsA('BasePart') then
+                local data = itemDataForTool(child)
+                if nameLooksMelee(child.Name) or isMeleeItem(data, child.Name) then
+                    meleeRangeHookState.cachedTool = child
+                    return child
+                end
+                local ok, attributes = pcall(child.GetAttributes, child)
+                if ok and type(attributes) == 'table' then
+                    for key, value in pairs(attributes) do
+                        if nameLooksMelee(key) or nameLooksMelee(value) then
+                            meleeRangeHookState.cachedTool = child
+                            return child
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local function queryStartsNearCharacter(origin)
+        if typeof(origin) ~= 'Vector3' then return false end
+        local player = game:GetService('Players').LocalPlayer
+        local character = player and player.Character
+        local root = character and character:FindFirstChild('HumanoidRootPart')
+        if not root then return false end
+        return (origin - root.Position).Magnitude <= 45 + math.max(0, meleeRangeHookState.value - 1)
+    end
+    local function extendDirection(direction, extra)
+        if typeof(direction) ~= 'Vector3' or direction.Magnitude <= 0.001 then return direction end
+        return direction.Unit * (direction.Magnitude + extra)
+    end
+    local function extendSize(size, extra)
+        if typeof(size) ~= 'Vector3' then return size end
+        return size + Vector3.new(extra * 2, extra * 2, extra * 2)
+    end
+    meleeRangeHookState.extendDirection = extendDirection
+    meleeRangeHookState.extendSize = extendSize
+    meleeRangeHookState.isMeleeEquipped = equippedMeleeTool
+
+    local function installMeleeQueryHook()
+        if meleeRangeHookState.installed then return true end
+        local hookMeta = rawget(sharedEnv, 'hookmetamethod') or hookmetamethod
+        local getMethod = rawget(sharedEnv, 'getnamecallmethod') or getnamecallmethod
+        local checkCaller = rawget(sharedEnv, 'checkcaller') or checkcaller
+        local wrap = rawget(sharedEnv, 'newcclosure') or newcclosure or function(fn) return fn end
+        if type(hookMeta) ~= 'function' or type(getMethod) ~= 'function' then
+            return false, 'executor does not provide namecall hooks'
+        end
+        local oldNamecall
+        local success, err = pcall(function()
+            oldNamecall = hookMeta(game, '__namecall', wrap(function(self, ...)
+                local args = { ... }
+                local state = rawget(sharedEnv, '__YOKAI_MELEE_QUERY_STATE_V2')
+                local method = getMethod()
+                local gameCall = type(checkCaller) ~= 'function' or not checkCaller()
+                if state and state.active and gameCall and self == workspace
+                    and (tonumber(state.value) or 1) > 1
+                    and type(state.isMeleeEquipped) == 'function'
+                    and state.isMeleeEquipped()
+                then
+                    local extra = math.clamp((tonumber(state.value) or 1) - 1, 0, 19)
+                    local extended = false
+                    if method == 'Raycast' and typeof(args[1]) == 'Vector3'
+                        and typeof(args[2]) == 'Vector3' and args[2].Magnitude <= 40
+                        and queryStartsNearCharacter(args[1])
+                    then
+                        args[2] = extendDirection(args[2], extra)
+                        extended = true
+                    elseif method == 'GetPartBoundsInRadius' and typeof(args[1]) == 'Vector3'
+                        and type(args[2]) == 'number' and args[2] <= 30
+                        and queryStartsNearCharacter(args[1])
+                    then
+                        args[2] += extra
+                        extended = true
+                    elseif method == 'GetPartBoundsInBox' and typeof(args[1]) == 'CFrame'
+                        and typeof(args[2]) == 'Vector3' and args[2].Magnitude <= 50
+                        and queryStartsNearCharacter(args[1].Position)
+                    then
+                        args[2] = extendSize(args[2], extra)
+                        extended = true
+                    elseif method == 'Blockcast' and typeof(args[1]) == 'CFrame'
+                        and typeof(args[2]) == 'Vector3' and typeof(args[3]) == 'Vector3'
+                        and args[3].Magnitude <= 40 and queryStartsNearCharacter(args[1].Position)
+                    then
+                        args[2] = extendSize(args[2], extra)
+                        args[3] = extendDirection(args[3], extra)
+                        extended = true
+                    elseif method == 'Spherecast' and typeof(args[1]) == 'Vector3'
+                        and type(args[2]) == 'number' and typeof(args[3]) == 'Vector3'
+                        and args[3].Magnitude <= 40 and queryStartsNearCharacter(args[1])
+                    then
+                        args[2] += extra
+                        args[3] = extendDirection(args[3], extra)
+                        extended = true
+                    elseif (method == 'FindPartOnRay' or method == 'FindPartOnRayWithIgnoreList'
+                        or method == 'FindPartOnRayWithWhitelist') and typeof(args[1]) == 'Ray'
+                        and args[1].Direction.Magnitude <= 40
+                        and queryStartsNearCharacter(args[1].Origin)
+                    then
+                        args[1] = Ray.new(args[1].Origin, extendDirection(args[1].Direction, extra))
+                        extended = true
+                    elseif (method == 'FindPartsInRegion3' or method == 'FindPartsInRegion3WithIgnoreList'
+                        or method == 'FindPartsInRegion3WithWhiteList') and typeof(args[1]) == 'Region3'
+                        and queryStartsNearCharacter(args[1].CFrame.Position)
+                    then
+                        local center = args[1].CFrame.Position
+                        local size = extendSize(args[1].Size, extra)
+                        args[1] = Region3.new(center - size * 0.5, center + size * 0.5)
+                        extended = true
+                    end
+                    if extended then
+                        state.queryHits = (tonumber(state.queryHits) or 0) + 1
+                        state.lastMethod = method
+                    end
+                end
+                return oldNamecall(self, table.unpack(args))
+            end))
+        end)
+        if not success then return false, err end
+        if type(oldNamecall) ~= 'function' then return false, 'namecall hook returned no original method' end
+        meleeRangeHookState.installed = true
+        return true
+    end
+    local hookOk, hookError = installMeleeQueryHook()
+    if not hookOk then
+        warn('[Yokai Melee Range] Query hook unavailable: ' .. tostring(hookError))
+    end
+
     local meleeFieldLookup = {}
     for _, field in ipairs(meleeRangeFields) do
         meleeFieldLookup[string.lower(field)] = true
@@ -494470,6 +494656,8 @@ local function __yokai_install_native_firerate()
             if part.Parent then part.Size = size end
         end
         lastMeleeMultiplier = 1
+        meleeRangeHookState.value = 1
+        meleeRangeHookState.cachedTool = nil
     end
 
     local function applyCharacterHitboxes(multiplier)
@@ -494500,6 +494688,10 @@ local function __yokai_install_native_firerate()
 
     local function applyMeleeRange(value)
         local multiplier = math.clamp(math.floor((tonumber(value) or 1) + 0.5), 1, 20)
+        meleeRangeHookState.value = multiplier
+        meleeRangeHookState.active = true
+        meleeRangeHookState.cachedTool = nil
+        meleeRangeHookState.toolCheckAt = 0
         local added = false
         for itemName, data in pairs(items) do
             if type(data) == 'table' and not meleeOriginals[data] then
@@ -494559,6 +494751,7 @@ local function __yokai_install_native_firerate()
         library.ScreenGui.Destroying:Connect(function()
             restore()
             restoreMeleeRange()
+            meleeRangeHookState.active = false
             for _, connection in ipairs(meleeConnections) do connection:Disconnect() end
         end)
     end
@@ -494569,6 +494762,7 @@ local function __yokai_install_native_firerate()
         applyMeleeRange = applyMeleeRange,
         restoreMeleeRange = restoreMeleeRange,
         meleeSlider = meleeSlider,
+        meleeQueryState = meleeRangeHookState,
     }
 end
 
