@@ -494072,11 +494072,19 @@ end
 -- Exact native Toggle/Slider binding; visible-only, shared observers, no Heartbeat.
 local function startGodModeController()
     local env = getgenv and getgenv() or _G
+    local previousSetter = type(env) == 'table' and rawget(env, '__YUREI_GOD_SET') or nil
+    if type(previousSetter) == 'function' then
+        pcall(previousSetter, false)
+    end
     local rs = game:GetService('RunService')
     local player = game:GetService('Players').LocalPlayer
-    local active, root, original, voidPosition = false, nil, nil, nil
-    local stickyVoidPosition, stickyAxis = nil, nil
+    local active, root = false, nil
+    local stickyVoidCFrame, stickyAxis = nil, nil
+    local pendingRestore = nil
+    local bridgePublishing = false
+    local activeBridge = nil
     local heartbeat, renderName = nil, 'YureiGodNativeRender'
+    local bridgeOwner = 'yurei-native:sticky-god'
     local rng = Random.new()
     -- Snapshot conflicting toggles before God Mode starts.
     local conflictingIds = {
@@ -494117,26 +494125,60 @@ local function startGodModeController()
             end
         end
     end
-    -- Restore only if the root is still at our own Void position.
-    -- Never overwrite a position written by Fly or another controller.
-    local function restore()
-        if root and original and voidPosition and root.Parent then
-            pcall(function()
-                if (root.Position - voidPosition).Magnitude < 10000 then
-                    root.CFrame = original
-                end
-            end)
+    local function resolveBridge()
+        local bridge = rawget(env, '__UE_RAGEBOT_BACKGROUND_BRIDGE')
+        if type(bridge) == 'table' and type(bridge.set_background) == 'function' then
+            return bridge
         end
-        original, voidPosition = nil, nil
+        return nil
+    end
+    local function clearBridge()
+        local bridge = activeBridge or resolveBridge()
+        if bridge and type(bridge.clear_background) == 'function' then
+            pcall(bridge.clear_background, bridgeOwner)
+        elseif bridge then
+            pcall(bridge.set_background, bridgeOwner, nil, 0)
+        end
+        bridgePublishing = false
+        activeBridge = nil
+    end
+    local function restore()
+        local saved = pendingRestore
+        pendingRestore = nil
+        if not saved or not saved.root or not saved.root.Parent then return end
+        pcall(function()
+            saved.root.CFrame = saved.cframe
+            saved.root.AssemblyLinearVelocity = saved.linearVelocity
+            saved.root.AssemblyAngularVelocity = saved.angularVelocity
+        end)
+    end
+    local function resetSticky(current)
+        stickyVoidCFrame = nil
+        stickyAxis = nil
+        if not current or not current.Parent then return end
+
+        -- 2^20 is far outside normal maps while retaining sub-stud float precision.
+        -- Keeping Y local avoids a replicated kill-plane crossing.
+        local base = current.CFrame
+        local p = base.Position
+        stickyAxis = rng:NextInteger(0, 1) == 0 and 1 or 3
+        local sign = rng:NextInteger(0, 1) == 0 and -1 or 1
+        local far = 1048576 * sign
+        local position = stickyAxis == 1
+            and Vector3.new(far, p.Y, p.Z)
+            or Vector3.new(p.X, p.Y, far)
+        stickyVoidCFrame = CFrame.new(position) * base.Rotation
     end
     local function stop()
         active = false
         if heartbeat then heartbeat:Disconnect(); heartbeat = nil end
-        pcall(function() rs:UnbindFromRenderStep(renderName) end)
+        clearBridge()
         restore()
+        pcall(function() rs:UnbindFromRenderStep(renderName) end)
         root = nil
-        stickyVoidPosition, stickyAxis = nil, nil
+        stickyVoidCFrame, stickyAxis = nil, nil
         env.__YUREI_GOD_NATIVE_ACTIVE = false
+        env.__YUREI_GOD_NATIVE_BRIDGE = false
     end
     env.__YUREI_GOD_SET = function(value)
         stop()
@@ -494149,45 +494191,62 @@ local function startGodModeController()
         disableConflicts()
         active = true
         env.__YUREI_GOD_NATIVE_ACTIVE = true
-        -- Restore immediately before the normal camera pass, not at the
-        -- beginning of rendering where other character controllers may run.
+        env.__YUREI_GOD_NATIVE_BRIDGE = false
+        pcall(function() rs:UnbindFromRenderStep(renderName) end)
+        -- The fallback temporarily writes the sticky cell after physics. Restore
+        -- the complete local state immediately before the normal camera pass.
         rs:BindToRenderStep(renderName, Enum.RenderPriority.Camera.Value - 2, restore)
         heartbeat = rs.Heartbeat:Connect(function()
             if not active then return end
+            -- RenderStep can be skipped while unfocused. Never let an old remote
+            -- transform become the next local snapshot.
+            restore()
             local character = player.Character
             local current = character and character:FindFirstChild('HumanoidRootPart')
-            if not current then restore(); root = nil; return end
-            if current ~= root then
-                restore()
-                root = current
-                stickyVoidPosition, stickyAxis = nil, nil
+            local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+            if not current or not humanoid or humanoid.Health <= 0 then
+                clearBridge()
+                root = nil
+                stickyVoidCFrame, stickyAxis = nil, nil
+                return
             end
-            -- Do not suppress God Mode based on Fly toggle state.
-            -- If another controller already moved the root, never use a
-            -- remote Void position as the new starting point.
-            if original ~= nil then restore() end
-            -- A previous Void position that survived restoration must never
-            -- become the next base position. Skip this frame instead.
-            if voidPosition ~= nil then return end
-            local cf = root.CFrame
-            original = cf
-            -- Sticky voidspam: choose one remote replication cell for the life of
-            -- this root and keep publishing it instead of rolling a new point every frame.
-            if not stickyVoidPosition then
-                -- Keep Y local so the server never sees a vertical kill-plane crossing.
-                stickyAxis = rng:NextInteger(0, 1) == 0 and 1 or 3
-                local sign = rng:NextInteger(0, 1) == 0 and -1 or 1
-                local far = 1073741824 * sign
-                local p = cf.Position
-                if stickyAxis == 1 then
-                    stickyVoidPosition = Vector3.new(far, p.Y, p.Z)
-                else
-                    stickyVoidPosition = Vector3.new(p.X, p.Y, far)
+            if current ~= root then
+                clearBridge()
+                root = current
+                resetSticky(root)
+            end
+            if not stickyVoidCFrame then resetSticky(root) end
+
+            -- Preferred path: the background owner publishes the same immutable
+            -- cell continuously and the real root is never moved.
+            local bridge = resolveBridge()
+            if bridge then
+                local ok, result = pcall(
+                    bridge.set_background, bridgeOwner, stickyVoidCFrame, 1000
+                )
+                if ok and result ~= false then
+                    bridgePublishing = true
+                    activeBridge = bridge
+                    env.__YUREI_GOD_NATIVE_BRIDGE = true
+                    return
                 end
             end
-            local pos = stickyVoidPosition
-            voidPosition = pos
-            pcall(function() root.CFrame = cf - cf.Position + pos end)
+
+            -- Bridge unavailable: preserve CFrame and both velocities, publish the
+            -- exact same sticky cell for this frame, then restore before camera work.
+            if bridgePublishing then clearBridge() end
+            env.__YUREI_GOD_NATIVE_BRIDGE = false
+            pendingRestore = {
+                root = root,
+                cframe = root.CFrame,
+                linearVelocity = root.AssemblyLinearVelocity,
+                angularVelocity = root.AssemblyAngularVelocity,
+            }
+            pcall(function()
+                root.CFrame = stickyVoidCFrame
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            end)
         end)
     end
     local lib = rawget(env, 'Library')
@@ -494197,6 +494256,7 @@ local function startGodModeController()
             restoreConflicts()
             env.__YUREI_GOD_SET = nil
             env.__YUREI_GOD_NATIVE_ACTIVE = nil
+            env.__YUREI_GOD_NATIVE_BRIDGE = nil
         end)
     end
 end
@@ -495214,7 +495274,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
 
                         -- God Mode void spam: moves only the decoy horizontally. The real body keeps its
                         -- safe depth band; the decoy Y is still safeVoidY from getGodModeVoidY.
-                        local godVoidState = { nextAt = 0, x = 0, z = 0, dirX = 1, dirZ = 0 }
+                        local godVoidState = {
+                            nextAt = 0, lastAt = 0, x = 0, z = 0,
+                            dirX = 1, dirZ = 0, sequence = 0,
+                        }
                         local function getGodModeChoice(name, fallback)
                             local reg = liveRegistry('Options') or Options
                             local opt = type(reg) == 'table' and reg[name] or nil
@@ -495226,23 +495289,33 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             local method = getGodModeChoice('ragebot_god_void_method', 'shallow')
                             local radius = getGodModeOption('ragebot_god_void_radius', 60, 5, 400)
                             local now = os.clock()
+                            local dt = math.clamp(now - (godVoidState.lastAt > 0 and godVoidState.lastAt or now), 0, 0.05)
+                            godVoidState.lastAt = now
                             if method == 'orbit' then
-                                local a = t * 2.2
-                                return math.cos(a) * radius, math.sin(a) * radius
+                                local a = t * 2.2 + math.sin(t * 0.73) * 0.9
+                                local pulse = radius * (0.72 + math.sin(t * 1.37) * 0.28)
+                                return math.cos(a) * pulse, math.sin(a) * pulse
                             elseif method == 'drift' then
                                 if now >= godVoidState.nextAt then
-                                    godVoidState.nextAt = now + 0.4
+                                    godVoidState.sequence += 1
+                                    godVoidState.nextAt = now + 0.19 + math.random() * 0.37
                                     local a = math.random() * math.pi * 2
                                     godVoidState.dirX, godVoidState.dirZ = math.cos(a), math.sin(a)
                                 end
-                                godVoidState.x = math.clamp(godVoidState.x + godVoidState.dirX * radius * 0.05, -radius, radius)
-                                godVoidState.z = math.clamp(godVoidState.z + godVoidState.dirZ * radius * 0.05, -radius, radius)
+                                godVoidState.x = math.clamp(godVoidState.x + godVoidState.dirX * radius * dt * 1.8, -radius, radius)
+                                godVoidState.z = math.clamp(godVoidState.z + godVoidState.dirZ * radius * dt * 1.8, -radius, radius)
                                 return godVoidState.x, godVoidState.z
                             elseif method == 'random jump' or method == 'quantum' then
                                 if now >= godVoidState.nextAt then
-                                    godVoidState.nextAt = now + (method == 'quantum' and 0.18 or 0.35)
+                                    godVoidState.sequence += 1
+                                    local jitter = math.abs(math.sin(godVoidState.sequence * 12.9898))
+                                    godVoidState.nextAt = now + (method == 'quantum'
+                                        and (0.045 + jitter * 0.14)
+                                        or (0.22 + jitter * 0.31))
                                     local a = math.random() * math.pi * 2
-                                    local r = method == 'quantum' and radius or (radius * (0.3 + math.random() * 0.7))
+                                    local r = radius * (method == 'quantum'
+                                        and (0.55 + math.random() * 0.45)
+                                        or (0.3 + math.random() * 0.7))
                                     godVoidState.x, godVoidState.z = math.cos(a) * r, math.sin(a) * r
                                 end
                                 return godVoidState.x, godVoidState.z
@@ -495468,6 +495541,36 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 end
                             end
                             return best
+                        end
+
+                        local function steerBaitAroundObstacles(candidate, origin, travelDirection)
+                            if typeof(candidate) ~= 'Vector3' or typeof(origin) ~= 'Vector3' then
+                                return candidate
+                            end
+                            local delta = Vector3.new(candidate.X - origin.X, 0, candidate.Z - origin.Z)
+                            if delta.Magnitude <= 1 then return candidate end
+                            refreshUndergroundRayFilter()
+                            local castOrigin = origin + Vector3.new(0, 2.5, 0)
+                            local hit
+                            pcall(function()
+                                hit = workspace:Raycast(castOrigin, delta, undergroundRayParams)
+                            end)
+                            if not hit or hit.Distance >= delta.Magnitude - 1.5 then
+                                return candidate
+                            end
+
+                            local normal = Vector3.new(hit.Normal.X, 0, hit.Normal.Z)
+                            if normal.Magnitude <= 0.05 then return origin end
+                            normal = normal.Unit
+                            local tangent = Vector3.new(-normal.Z, 0, normal.X)
+                            if travelDirection and tangent:Dot(travelDirection) < 0 then
+                                tangent = -tangent
+                            elseif tangent:Dot(delta) < 0 then
+                                tangent = -tangent
+                            end
+                            local clearance = math.clamp(delta.Magnitude * 0.45, 8, 28)
+                            local wallClear = hit.Position + normal * 3 + tangent * clearance
+                            return Vector3.new(wallClear.X, candidate.Y, wallClear.Z)
                         end
 
                         -- Sleepy Hub-style underground movement: preserve a virtual surface
@@ -495727,6 +495830,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             state.weaponPartSampleAt = 0
                             state.weaponPartVelocity = Vector3.zero
                             state.weaponChangedAt = -math.huge
+                            state.teleportAt = -math.huge
+                            state.teleportDelta = Vector3.zero
+                            state.spoofScore = 0
+                            state.lastReliableVelocity = Vector3.zero
 
                             state.characterConnections[#state.characterConnections + 1] = character.ChildAdded:Connect(function()
                                 state.weaponScanAt = 0
@@ -495868,7 +495975,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     localPosition.Z - enemyPosition.Z
                                 )
                                 local distance = delta.Magnitude
-                                if distance <= 0.01 or distance > 165 then continue end
+                                if distance <= 0.01 or distance > 300 then continue end
                                 -- Baiting may be attacked by players using the same void plane.
                                 -- Accept nearby attackers on either the visible or protected-void Y.
                                 local visibleVerticalDistance = math.abs(localPosition.Y - enemyPosition.Y)
@@ -495885,6 +495992,12 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     local measured = (enemyPosition - state.rootPosition) / sampleDt
                                     if measured.Magnitude <= 180 then
                                         state.estimatedVelocity = state.estimatedVelocity:Lerp(measured, 0.65)
+                                        state.lastReliableVelocity = measured
+                                        state.spoofScore = math.max(0, state.spoofScore - sampleDt * 2.5)
+                                    else
+                                        state.teleportAt = now
+                                        state.teleportDelta = enemyPosition - state.rootPosition
+                                        state.spoofScore = math.min(8, state.spoofScore + 1.5)
                                     end
                                 end
                                 state.rootPosition = enemyPosition
@@ -495898,7 +496011,15 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     state.estimatedVelocity.X, 0, state.estimatedVelocity.Z
                                 )
                                 local enemyVelocity = enemyPlanarVelocity
-                                if enemyPlanarVelocity.Magnitude < 1.25 then
+                                if enemyPlanarVelocity.Magnitude > 240 then
+                                    local reliableVelocity = state.lastReliableVelocity or Vector3.zero
+                                    reliableVelocity = Vector3.new(
+                                        reliableVelocity.X, 0, reliableVelocity.Z
+                                    )
+                                    enemyVelocity = estimatedPlanarVelocity.Magnitude > 1
+                                        and estimatedPlanarVelocity or reliableVelocity
+                                    state.spoofScore = math.min(8, state.spoofScore + 0.5)
+                                elseif enemyPlanarVelocity.Magnitude < 1.25 then
                                     enemyVelocity = estimatedPlanarVelocity
                                 elseif estimatedPlanarVelocity.Magnitude > 2 then
                                     enemyVelocity = enemyPlanarVelocity:Lerp(estimatedPlanarVelocity, 0.30)
@@ -496056,6 +496177,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                         and enemyPlanarSpeed >= 8 and facingDot >= 0.42)
                                 )
 
+                                local recentTeleport = now - (state.teleportAt or -math.huge) <= 0.8
                                 local score = (knownMelee and 30 or (hasWeapon and 12 or 0))
                                     + math.clamp(closingSpeed / 18, 0, 1) * 30
                                     + math.clamp(state.closingAcceleration / 32, 0, 1) * 20
@@ -496065,10 +496187,12 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     + (nearContactCommit and 22 or 0)
                                     + (pursuitCommit and 32 or 0)
                                     + (replicatedSwingCommit and 70 or 0)
+                                    + math.min(state.spoofScore or 0, 5) * 9
+                                    + (recentTeleport and 32 or 0)
 
                                 local isThreat = replicatedSwingCommit or weaponLungeCommit
                                     or rootLungeCommit or accelerationCommit or nearContactCommit
-                                    or pursuitCommit
+                                    or pursuitCommit or (recentTeleport and distance <= 300)
                                 if isThreat and (not bestScore or score > bestScore) then
                                     bestScore = score
                                     bestThreat = {
@@ -496082,6 +496206,8 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                         closingSpeed = closingSpeed,
                                         closingAcceleration = state.closingAcceleration,
                                         pursuit = pursuitCommit,
+                                        teleporting = recentTeleport,
+                                        spoofScore = state.spoofScore or 0,
                                     }
                                 end
                             end
@@ -496100,6 +496226,8 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         local baitDodgeSide = 1
                         local baitNextJukeAt = 0
                         local baitLastThreatPlayer
+                        local baitEntropy = 0
+                        local baitBurstUntil = 0
 
                         local function resetBaitChase()
                             baitMeleeOffset = Vector3.zero
@@ -496114,6 +496242,8 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             baitDodgeSide = 1
                             baitNextJukeAt = 0
                             baitLastThreatPlayer = nil
+                            baitEntropy = 0
+                            baitBurstUntil = 0
                         end
 
                         local function updateBaitMeleeEvasion(localPosition, localVelocity)
@@ -496239,12 +496369,20 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     baitLastThreatPlayer = threat.player
                                     baitDodgeSide = (threat.player.UserId % 2 == 0) and 1 or -1
                                     baitNextJukeAt = now
+                                    baitEntropy = (math.abs(threat.player.UserId) % 997) * 0.013
                                 end
                                 if now >= baitNextJukeAt and (threat.attackAnimation
                                     or (tonumber(threat.distance) or math.huge) <= 15)
                                 then
                                     baitDodgeSide = -baitDodgeSide
-                                    baitNextJukeAt = now + (threat.attackAnimation and 0.16 or 0.31)
+                                    baitEntropy = (baitEntropy * 1.61803398875 + now * 0.173) % 17
+                                    local cadenceNoise = math.abs(math.sin(baitEntropy * 7.31))
+                                    baitNextJukeAt = now + (threat.attackAnimation
+                                        and (0.07 + cadenceNoise * 0.09)
+                                        or (0.17 + cadenceNoise * 0.24))
+                                    if threat.teleporting or cadenceNoise > 0.82 then
+                                        baitBurstUntil = now + 0.18 + cadenceNoise * 0.17
+                                    end
                                 end
                                 baitLockedPlayer = threat.player
                                 baitLockUntil = now + 4.25
@@ -496292,6 +496430,9 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                             attackAnimation = attackAge <= 0.55,
                                             knownMelee = state and state.weaponKnown == true,
                                             pursuit = true,
+                                            teleporting = state
+                                                and now - (state.teleportAt or -math.huge) <= 0.8,
+                                            spoofScore = state and state.spoofScore or 0,
                                         }
                                     else
                                         baitLockedPlayer = nil
@@ -496307,7 +496448,14 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 or (tonumber(threat.distance) or math.huge) <= 12)
                             then
                                 baitDodgeSide = -baitDodgeSide
-                                baitNextJukeAt = now + (threat.attackAnimation and 0.16 or 0.31)
+                                baitEntropy = (baitEntropy * 1.41421356237 + now * 0.211) % 19
+                                local cadenceNoise = math.abs(math.cos(baitEntropy * 5.17))
+                                baitNextJukeAt = now + (threat.attackAnimation
+                                    and (0.07 + cadenceNoise * 0.10)
+                                    or (0.16 + cadenceNoise * 0.25))
+                                if threat.teleporting or cadenceNoise > 0.84 then
+                                    baitBurstUntil = now + 0.16 + cadenceNoise * 0.19
+                                end
                             end
 
                             if threat and threat.root and threat.root.Parent then
@@ -496369,6 +496517,11 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     local lateral = Vector3.new(-chaseDirection.Z, 0, chaseDirection.X)
                                     local side = baitDodgeSide
                                     local speed = motionSpeed
+                                    local predictionTime = math.clamp(
+                                        0.10 + speed / 260 + (threat.teleporting and 0.14 or 0),
+                                        0.10, 0.38
+                                    )
+                                    local predictedEnemyPosition = enemyPosition + motion * predictionTime
                                     -- Keep the bait decoy at a realistic lure distance so pursuers
                                     -- actually chase it, then step/strafe out of range on swing.
                                     local leadDistance = math.clamp(20 + speed * 0.78, 18, 56)
@@ -496377,13 +496530,22 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     end
                                     local wave = math.sin(now * 10.7 + threat.player.UserId * 0.013) * 7
                                         + math.sin(now * 4.1 + 1.7) * 4
+                                        + math.sin(now * 23.9 + baitEntropy) * 3
                                     local strafeOffset = side * (12 + wave)
                                     if threat.attackAnimation then
                                         strafeOffset += side * 15
                                     end
+                                    if threat.teleporting then
+                                        strafeOffset += side * math.clamp(
+                                            18 + (tonumber(threat.spoofScore) or 0) * 3, 18, 40
+                                        )
+                                    elseif now <= baitBurstUntil then
+                                        strafeOffset += side * 20
+                                    end
                                     local dodgeDropY = (threat.attackAnimation
-                                        or (tonumber(threat.distance) or 999) <= 10) and -2.5 or 0
-                                    local baitTarget = enemyPosition
+                                        or threat.teleporting
+                                        or (tonumber(threat.distance) or 999) <= 10) and -3.5 or 0
+                                    local baitTarget = predictedEnemyPosition
                                         + chaseDirection * leadDistance
                                         + lateral * strafeOffset
                                     local targetOffset = Vector3.new(
@@ -496439,7 +496601,14 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                             local aimDot = fromEnemy.Magnitude > 0.01 and flatLook.Magnitude > 0.01
                                                 and flatLook.Unit:Dot(fromEnemy.Unit) or -1
                                             local armed = findMeleeWeapon(player.Character) ~= nil
-                                            local aimScore = aimDot * 120 - d * 0.16 + (armed and 24 or 0)
+                                            local enemyState = meleeThreatStates[player]
+                                            local spoof = enemyState and enemyState.spoofScore or 0
+                                            local teleported = enemyState
+                                                and now - (enemyState.teleportAt or -math.huge) <= 0.8
+                                            local aimScore = aimDot * 120 - d * 0.16
+                                                + (armed and 24 or 0)
+                                                + math.min(spoof, 5) * 8
+                                                + (teleported and 35 or 0)
                                             if aimScore > bestAimScore then
                                                 bestAimScore = aimScore
                                                 nearestEnemyRoot, nearestEnemyDist, nearestEnemyPlayer = eRoot, d, player
@@ -496460,14 +496629,30 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 local pattern = nearestEnemyPlayer and nearestEnemyPlayer.UserId * 0.017 or 0
                                 local strafe = math.sin(now * 9.3 + pattern) * 19
                                     + math.sin(now * 3.7 + pattern * 2) * 8
-                                local forward = math.clamp(nearestEnemyDist * 0.34, 12, 32)
+                                    + math.sin(now * 21.7 + baitEntropy) * 5
+                                local enemyVelocity = nearestEnemyRoot.AssemblyLinearVelocity
+                                local enemyPlanarVelocity = Vector3.new(enemyVelocity.X, 0, enemyVelocity.Z)
+                                local enemyState = nearestEnemyPlayer and meleeThreatStates[nearestEnemyPlayer]
+                                if enemyPlanarVelocity.Magnitude > 240 and enemyState then
+                                    enemyPlanarVelocity = enemyState.estimatedVelocity or Vector3.zero
+                                end
+                                local lead = enemyPlanarVelocity * math.clamp(
+                                    0.08 + enemyPlanarVelocity.Magnitude / 400, 0.08, 0.28
+                                )
+                                local forward = math.clamp(nearestEnemyDist * 0.34, 12, 36)
                                 local aimed = bestAimScore > 62
                                 if aimed then
                                     baitThreatUrgency = math.max(baitThreatUrgency, 0.72)
                                     strafe *= 1.35
                                 end
-                                local flickerY = aimed and ((math.floor(now * 5) % 2 == 0) and 4 or -2) or 0
-                                idleOffset = dir * forward + sideVec * strafe + Vector3.new(0, flickerY, 0)
+                                if enemyState and now - (enemyState.teleportAt or -math.huge) <= 0.8 then
+                                    strafe *= 1.7
+                                    forward = math.min(forward + 18, 54)
+                                end
+                                local flickerY = aimed
+                                    and (math.sin(now * 13.7 + baitEntropy) > 0.23 and 4 or -3) or 0
+                                idleOffset = dir * forward + sideVec * strafe + lead
+                                    + Vector3.new(0, flickerY, 0)
                             else
                                 local orbitAngle = now * 3.5
                                 idleOffset = Vector3.new(math.cos(orbitAngle) * 26, 0, math.sin(orbitAngle) * 26)
@@ -496504,6 +496689,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             local hum, root = getParts()
                             if not hum then
                                 movementBridgePublishing = false
+                                godFloorCache = nil
                                 clearBackgroundServer('god-mode')
                                 clearBackgroundServer('underground')
                                 clearBackgroundServer('baiting')
@@ -496518,6 +496704,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             -- The native controller owns God Mode replication. Do not let the
                             -- addon's shallow below-floor bridge overwrite its sticky void cell.
                             if godMode and rawget(genv, '__YUREI_GOD_NATIVE_ACTIVE') == true then
+                                godFloorCache = nil
                                 clearBackgroundServer('god-mode')
                                 clearBackgroundServer('underground')
                                 clearBackgroundServer('baiting')
@@ -496618,6 +496805,9 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 local baitPosition = predictedPosition + baitOffset
                                     + lookFlat * lureDistance
                                     + Vector3.new(0, lureHeight, 0)
+                                baitPosition = steerBaitAroundObstacles(
+                                    baitPosition, predictedPosition, baitTravelDirection
+                                )
                                 do
                                     -- Move the decoy toward the lure spot at the configured speed.
                                     local dt = math.clamp(tonumber(deltaTime) or 0, 0, 0.1)
@@ -496673,11 +496863,19 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     return false
                                 end
                                 baitY = math.clamp(baitY, baitFloor - 3, baitFloor + 40)
+                                local decoyRotation = baitAnchorCFrame.Rotation
+                                local planarDecoyVelocity = Vector3.new(
+                                    baitDecoyVelocity.X, 0, baitDecoyVelocity.Z
+                                )
+                                if planarDecoyVelocity.Magnitude > 2 then
+                                    local direction = planarDecoyVelocity.Unit
+                                    decoyRotation = CFrame.lookAt(Vector3.zero, direction).Rotation
+                                end
                                 local decoyCFrame = CFrame.new(
                                     baitPosition.X,
                                     baitY,
                                     baitPosition.Z
-                                ) * baitAnchorCFrame.Rotation
+                                ) * decoyRotation
                                 local published = setBackgroundServer('baiting', decoyCFrame, 130)
                                 movementBridgePublishing = published == true
                                 if not published then
@@ -496721,22 +496919,58 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     movementBridgePublishing = false
                                     return false
                                 end
-                                local ignoreCharacters = {}
-                                for _, player in ipairs(players:GetPlayers()) do
-                                    if player.Character then
-                                        ignoreCharacters[#ignoreCharacters + 1] = player.Character
-                                    end
+                                local now = os.clock()
+                                if not godFloorCache or godFloorCache.root ~= root then
+                                    godVoidState.nextAt = 0
+                                    godVoidState.lastAt = 0
+                                    godVoidState.x, godVoidState.z = 0, 0
+                                    godVoidState.sequence = 0
+                                    godFloorCache = {
+                                        root = root,
+                                        Y = nil,
+                                        position = position,
+                                        sampledAt = -math.huge,
+                                        nextSampleAt = 0,
+                                    }
                                 end
-                                undergroundRayParams.FilterDescendantsInstances = ignoreCharacters
-                                -- Refresh the floor only while the body is on or near the surface.
-                                -- Sampling from inside the void made the decoy drift and climb.
-                                if not godFloorCache or position.Y > godFloorCache.Y - 6 then
-                                    local freshGround = sampleUndergroundGround(position)
-                                    if isFiniteNumber(freshGround) then
-                                        godFloorCache = { Y = freshGround }
+
+                                -- Re-sample on a short cadence and immediately after a material
+                                -- horizontal move. A median of nearby rays rejects thin props and
+                                -- isolated ledges without allowing one missed ray to kill the mode.
+                                local planarMoved = Vector3.new(
+                                    position.X - godFloorCache.position.X, 0,
+                                    position.Z - godFloorCache.position.Z
+                                ).Magnitude
+                                if now >= godFloorCache.nextSampleAt or planarMoved >= 8 then
+                                    local samples = {}
+                                    local offsets = {
+                                        Vector3.zero,
+                                        Vector3.new(2.5, 0, 0),
+                                        Vector3.new(-2.5, 0, 0),
+                                        Vector3.new(0, 0, 2.5),
+                                        Vector3.new(0, 0, -2.5),
+                                    }
+                                    for _, offset in ipairs(offsets) do
+                                        local ground = sampleUndergroundGround(position + offset, 24, 192)
+                                        if isFiniteNumber(ground) then
+                                            samples[#samples + 1] = ground
+                                        end
                                     end
+                                    if #samples > 0 then
+                                        table.sort(samples)
+                                        local middle = math.ceil(#samples * 0.5)
+                                        local freshGround = samples[middle]
+                                        if not godFloorCache.Y or math.abs(freshGround - godFloorCache.Y) <= 96
+                                            or planarMoved >= 24 then
+                                            godFloorCache.Y = freshGround
+                                            godFloorCache.sampledAt = now
+                                        end
+                                    end
+                                    godFloorCache.position = position
+                                    godFloorCache.nextSampleAt = now + 0.12
                                 end
-                                local sampledGroundY = godFloorCache and godFloorCache.Y or nil
+                                local sampledGroundY = now - godFloorCache.sampledAt <= 1.25
+                                    and godFloorCache.Y or nil
                                 if not sampledGroundY then
                                     -- Never guess a below-floor coordinate when the map floor cannot be sampled.
                                     clearBackgroundServer('god-mode')
@@ -496768,6 +497002,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 end
                                 return movementBridgePublishing
                             end
+                            godFloorCache = nil
                             clearBackgroundServer('god-mode')
 
                             -- Sleepy Hub-style Underground: walk along the saved surface
@@ -497004,6 +497239,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                         refreshMovementVoidProtection()
                                         if not activeMovementModes then
                                             movementBridgePublishing = false
+                                            godFloorCache = nil
                                             restoreLastClientPosition()
                                             restoreCharacterVisibility()
                                             setUndergroundCameraActive(false)
@@ -497026,6 +497262,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 end
                             else
                                 resetGodModeCycle()
+                                godFloorCache = nil
                                 movementBridgePublishing = false
                                 restoreLastClientPosition()
                                 restoreCharacterVisibility()
@@ -497045,6 +497282,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
 
                         local characterAddedConnection = localPlayer.CharacterAdded:Connect(function(character)
                             lastClientState = nil
+                            godFloorCache = nil
                             movementBridgePublishing = false
                             undergroundVirtualCFrame = nil
                             undergroundCharacter = nil
@@ -497083,6 +497321,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
 
                         local characterRemovingConnection = localPlayer.CharacterRemoving:Connect(function(character)
                             movementBridgePublishing = false
+                            godFloorCache = nil
                             restoreLastClientPosition(character)
                             undergroundVirtualCFrame = nil
                             undergroundCharacter = nil
@@ -499020,8 +499259,16 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                     return default
                 end
 
-                local K2 = { t0 = 0, boostAt = 0, fly = Vector3.zero, stop = nil, stopIdx = -1, spawn = nil, list = {}, last = nil }
-                local UE = { voidState = 2, voidT = 0, lastRandTp = 0 }
+                local K2 = { t0 = 0, stop = nil, stopIdx = -1, spawn = nil, list = {}, last = nil }
+                local UE = { t0 = 0, anchor = nil, jumpIndex = -1, offset = Vector3.zero }
+                local HVH = {
+                    t0 = 0,
+                    anchor = nil,
+                    cell = -1,
+                    from = Vector3.zero,
+                    target = Vector3.zero,
+                    velocity = Vector3.zero,
+                }
                 local neb = {
                     started = false,
                     mode = nil,
@@ -499030,11 +499277,17 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                     savedHumanoid = nil,
                     savedPlatformStand = nil,
                     savedWalkSpeed = nil,
+                    fallbackActive = false,
+                    safeCFrame = nil,
+                    safeLinearVelocity = nil,
+                    safeAngularVelocity = nil,
                 }
 
                 local function cycleTimes()
-                    local cycle = math.max(val('KiciaCycleMs', 50), 5) / 1000
-                    local fly = math.min(val('KiciaFlyMs', 25) / 1000, cycle * 0.95)
+                    -- Network replication cannot represent sub-frame phases reliably. Keep
+                    -- the configured ratio but guarantee at least one renderable fly and stop.
+                    local cycle = math.max(val('KiciaCycleMs', 50) / 1000, 1 / 30)
+                    local fly = math.clamp(val('KiciaFlyMs', 25) / 1000, 1 / 120, cycle - 1 / 120)
                     return cycle, fly
                 end
 
@@ -499069,7 +499322,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                     if mode ~= 'Solix counter' then
                         return fallback
                     end
-                    if K2.spawn ~= spawn then
+                    if K2.spawn ~= spawn or #K2.list == 0 then
                         buildSpawnList(spawn)
                     end
                     local count = #K2.list
@@ -499086,42 +499339,180 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
 
                 local function kiciaSolixInit(root, now)
                     K2.t0 = now
-                    K2.boostAt = now
                     K2.spawn = root.Position
-                    K2.fly = root.Position
                     K2.stop = nil
                     K2.stopIdx = -1
                     K2.list = {}
                 end
 
-                local function kiciaSolixStep(mode, root, dt)
+                local function kiciaSolixCFrame(mode, root)
                     local now = os.clock()
-                    local t = now - K2.t0
+                    local elapsed = math.max(0, now - K2.t0)
                     local cycle, flyWindow = cycleTimes()
-                    local flying = (t % cycle) < flyWindow
-                    if now >= K2.boostAt then
-                        if flying then
-                            K2.fly = K2.fly + Vector3.new(0, val('KiciaBoost', 100000), 0)
-                        end
-                        K2.boostAt = now + val('KiciaBoostMs', 600) / 1000
-                    end
+                    local idx = math.floor(elapsed / cycle)
+                    local phase = elapsed - idx * cycle
+                    local flying = phase < flyWindow
                     if not flying then
-                        local idx = math.floor(t / cycle)
                         if idx ~= K2.stopIdx or not K2.stop then
                             K2.stopIdx = idx
                             K2.stop = resolveStopPos(mode, K2.spawn)
                         end
-                        root.CFrame = CFrame.new(K2.stop) * CFrame.Angles(math.pi / 2, 0, 0)
-                    else
-                        local zig = math.cos(t * val('KiciaZigFreq', 8)) * val('KiciaZigAmp', 400) * dt
-                        K2.fly = K2.fly + Vector3.new(zig, val('KiciaFlySpeed', 15000) * dt, 0)
-                        root.CFrame = CFrame.new(K2.fly) * CFrame.Angles(-math.pi / 2, 0, 0)
+                        return CFrame.new(K2.stop) * CFrame.Angles(math.pi / 2, 0, 0), Vector3.zero, false
                     end
-                    root.AssemblyLinearVelocity = Vector3.zero
+
+                    local boostInterval = math.max(val('KiciaBoostMs', 600) / 1000, 0.05)
+                    local boostCount = math.floor(elapsed / boostInterval)
+                    local flySpeed = val('KiciaFlySpeed', 15000)
+                    local boost = val('KiciaBoost', 100000)
+                    local zigAmp = val('KiciaZigAmp', 400)
+                    local zigFreq = val('KiciaZigFreq', 8)
+                    local angle = elapsed * zigFreq
+                    local horizontal = Vector3.new(math.sin(angle) * zigAmp, 0, math.cos(angle) * zigAmp * 0.35)
+                    local y = K2.spawn.Y + flySpeed * elapsed + boost * boostCount
+                    -- Roblox transforms become unreliable at extreme coordinates.
+                    y = math.clamp(y, -900000, 900000)
+                    local position = Vector3.new(K2.spawn.X, y, K2.spawn.Z) + horizontal
+                    local velocity = Vector3.new(
+                        math.cos(angle) * zigAmp * zigFreq,
+                        flySpeed,
+                        -math.sin(angle) * zigAmp * zigFreq * 0.35
+                    )
+                    return CFrame.new(position) * CFrame.Angles(-math.pi / 2, 0, 0), velocity, true
+                end
+
+                local function ueInit(root, now)
+                    UE.t0 = now
+                    UE.anchor = root.Position
+                    UE.jumpIndex = -1
+                    UE.offset = Vector3.zero
+                    HVH.t0 = 0
+                    HVH.anchor = nil
+                    HVH.cell = -1
+                    HVH.from = Vector3.zero
+                    HVH.target = Vector3.zero
+                    HVH.velocity = Vector3.zero
+                end
+
+                local function ueCFrame(root)
+                    local elapsed = math.max(0, os.clock() - UE.t0)
+                    local cycle = 15
+                    local cycleElapsed = elapsed % cycle
+                    local jumpIndex = math.floor(elapsed / 10)
+                    if jumpIndex ~= UE.jumpIndex then
+                        UE.jumpIndex = jumpIndex
+                        local rng = Random.new(math.floor(UE.t0 * 1000) + jumpIndex * 7919)
+                        UE.offset = Vector3.new(
+                            rng:NextNumber(-2500, 2500),
+                            rng:NextNumber(500, 1200),
+                            rng:NextNumber(-2500, 2500)
+                        )
+                    end
+                    local speed = val('VoidSpeed', 3000)
+                    local base = UE.anchor or root.Position
+                    local position = base + UE.offset + Vector3.new(0, -500 + speed * cycleElapsed, 0)
+                    return CFrame.new(position) * CFrame.Angles(-math.pi / 2, 0, 0),
+                        Vector3.new(0, speed, 0)
+                end
+
+                local function hvhInit(root, now)
+                    HVH.t0 = now
+                    HVH.anchor = root.Position
+                    HVH.cell = -1
+                    HVH.from = root.Position
+                    HVH.target = root.Position
+                    HVH.velocity = Vector3.zero
+                end
+
+                local function hvhCFrame(root)
+                    local elapsed = math.max(0, os.clock() - HVH.t0)
+                    local interval = math.max(val('HvhSwitchMs', 85) / 1000, 1 / 120)
+                    local cell = math.floor(elapsed / interval)
+                    local phase = (elapsed - cell * interval) / interval
+                    local radius = val('HvhRadius', 2500)
+                    local vertical = val('HvhVertical', 6000)
+                    local velocityCap = val('HvhVelocitySpoof', 20000)
+
+                    if cell ~= HVH.cell then
+                        HVH.cell = cell
+                        HVH.from = HVH.target
+                        local seed = (math.abs(localPlayer.UserId) * 1103515245 + cell * 12345) % 2147483647
+                        local rng = Random.new(seed)
+                        local angle = rng:NextNumber(0, math.pi * 2)
+                        local distance = radius * rng:NextNumber(0.35, 1)
+                        local verticalPattern = cell % 4
+                        local yOffset
+                        if verticalPattern == 0 then
+                            yOffset = -vertical
+                        elseif verticalPattern == 1 then
+                            yOffset = vertical
+                        elseif verticalPattern == 2 then
+                            yOffset = rng:NextNumber(-vertical * 0.35, vertical * 0.35)
+                        else
+                            yOffset = -500 - rng:NextNumber(0, vertical * 0.2)
+                        end
+                        local anchor = neb.fallbackActive and neb.safeCFrame
+                            and neb.safeCFrame.Position or root.Position
+                        HVH.anchor = anchor
+                        HVH.target = anchor + Vector3.new(
+                            math.cos(angle) * distance,
+                            yOffset,
+                            math.sin(angle) * distance
+                        )
+                        local rawVelocity = (HVH.target - HVH.from) / interval
+                        if rawVelocity.Magnitude > velocityCap and velocityCap > 0 then
+                            rawVelocity = rawVelocity.Unit * velocityCap
+                        end
+                        -- Report the inverse vector on alternating cells to defeat simple
+                        -- linear resolvers that trust velocity more than transform history.
+                        HVH.velocity = cell % 2 == 0 and rawVelocity or -rawVelocity
+                    end
+
+                    local snapPhase = phase < 0.18 and (phase / 0.18) or 1
+                    local eased = 1 - (1 - snapPhase) ^ 3
+                    local position = HVH.from:Lerp(HVH.target, eased)
+                    local micro = math.min(radius * 0.08, 90)
+                    position += Vector3.new(
+                        math.sin(elapsed * 71.3) * micro,
+                        math.sin(elapsed * 97.1) * math.min(vertical * 0.025, 80),
+                        math.cos(elapsed * 83.7) * micro
+                    )
+                    local spin = elapsed * 37 + cell * 1.618
+                    return CFrame.new(position) * CFrame.Angles(spin * 0.37, spin, spin * 0.19),
+                        HVH.velocity
+                end
+
+                local function publishNebula(root, cframe, velocity, priority)
+                    if setBackgroundServer('nebula-counter', cframe, priority or 150) then
+                        if neb.fallbackActive and neb.safeCFrame then
+                            pcall(function()
+                                root.CFrame = neb.safeCFrame
+                                root.AssemblyLinearVelocity = neb.safeLinearVelocity or Vector3.zero
+                                root.AssemblyAngularVelocity = neb.safeAngularVelocity or Vector3.zero
+                            end)
+                            neb.safeCFrame = nil
+                            neb.safeLinearVelocity = nil
+                            neb.safeAngularVelocity = nil
+                        end
+                        neb.fallbackActive = false
+                        return true
+                    end
+                    if not neb.fallbackActive then
+                        neb.safeCFrame = root.CFrame
+                        neb.safeLinearVelocity = root.AssemblyLinearVelocity
+                        neb.safeAngularVelocity = root.AssemblyAngularVelocity
+                    end
+                    neb.fallbackActive = true
+                    local ok = pcall(function()
+                        root.CFrame = cframe
+                        root.AssemblyLinearVelocity = velocity or Vector3.zero
+                        root.AssemblyAngularVelocity = Vector3.zero
+                    end)
+                    return ok
                 end
 
                 local function nebulaStop()
                     unlockNebulaCamera()
+                    clearBackgroundServer('nebula-counter')
                     neb.started = false
                     neb.mode = nil
                     neb.root = nil
@@ -499146,12 +499537,27 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                     local root = character and character:FindFirstChild('HumanoidRootPart')
                     if root then
                         pcall(function()
-                            root.AssemblyLinearVelocity = Vector3.zero
+                            if neb.fallbackActive and neb.safeCFrame then
+                                root.CFrame = neb.safeCFrame
+                                root.AssemblyLinearVelocity = neb.safeLinearVelocity or Vector3.zero
+                                root.AssemblyAngularVelocity = neb.safeAngularVelocity or Vector3.zero
+                            end
                         end)
                     end
-                    UE.voidState = 2
-                    UE.voidT = 0
-                    UE.lastRandTp = 0
+                    neb.fallbackActive = false
+                    neb.safeCFrame = nil
+                    neb.safeLinearVelocity = nil
+                    neb.safeAngularVelocity = nil
+                    UE.t0 = 0
+                    UE.anchor = nil
+                    UE.jumpIndex = -1
+                    UE.offset = Vector3.zero
+                    HVH.t0 = 0
+                    HVH.anchor = nil
+                    HVH.cell = -1
+                    HVH.from = Vector3.zero
+                    HVH.target = Vector3.zero
+                    HVH.velocity = Vector3.zero
                 end
 
                 local function nebulaUpdate(dt)
@@ -499188,13 +499594,35 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         neb.root = root
                         if mode == 'Kicia counter' or mode == 'Solix counter' then
                             kiciaSolixInit(root, os.clock())
+                        elseif mode == 'HvH counter' then
+                            hvhInit(root, os.clock())
+                        else
+                            ueInit(root, os.clock())
                         end
                     end
 
                     if mode == 'Kicia counter' or mode == 'Solix counter' then
-                        pcall(kiciaSolixStep, mode, root, dt)
-                        neb.status = mode
+                        local counterCFrame, counterVelocity, flying = kiciaSolixCFrame(mode, root)
+                        if publishNebula(root, counterCFrame, counterVelocity) then
+                            neb.status = flying and 'fly phase' or 'drop phase'
+                        else
+                            neb.status = 'publish failed'
+                        end
+                    elseif mode == 'HvH counter' then
+                        local counterCFrame, counterVelocity = hvhCFrame(root)
+                        neb.status = publishNebula(root, counterCFrame, counterVelocity, 170)
+                            and 'anti-resolver' or 'publish failed'
                     else
+                        if neb.savedHumanoid ~= humanoid then
+                            neb.savedHumanoid = humanoid
+                            neb.savedPlatformStand = humanoid.PlatformStand
+                            neb.savedWalkSpeed = humanoid.WalkSpeed
+                        end
+                        local counterCFrame, counterVelocity = ueCFrame(root)
+                        local published = publishNebula(root, counterCFrame, counterVelocity)
+                        neb.status = published and 'void cycle' or 'publish failed'
+                    end
+                    if neb.fallbackActive then
                         if neb.savedHumanoid ~= humanoid then
                             neb.savedHumanoid = humanoid
                             neb.savedPlatformStand = humanoid.PlatformStand
@@ -499202,35 +499630,9 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         end
                         humanoid.PlatformStand = true
                         humanoid.WalkSpeed = 0
-                        local now = os.clock()
-                        if UE.voidState == 1 then
-                            if now - UE.voidT >= 15 then
-                                UE.voidState = 2
-                                UE.voidT = now
-                            end
-                            pcall(function()
-                                root.AssemblyLinearVelocity = Vector3.new(0, val('VoidSpeed', 3000), 0)
-                            end)
-                            if now - UE.lastRandTp >= 10 then
-                                UE.lastRandTp = now
-                                pcall(function()
-                                    root.CFrame = CFrame.new(root.Position + Vector3.new(
-                                        math.random(-2500, 2500),
-                                        math.random(500, 1200),
-                                        math.random(-2500, 2500)
-                                    )) * CFrame.Angles(-math.pi / 2, 0, 0)
-                                end)
-                            end
-                        else
-                            local y = root.Position.Y
-                            pcall(function()
-                                root.CFrame = CFrame.new(root.Position.X, y - 500, root.Position.Z) * CFrame.Angles(-math.pi / 2, 0, 0)
-                            end)
-                            UE.voidState = 1
-                            UE.voidT = now
-                            UE.lastRandTp = now
-                        end
-                        neb.status = 'in the void'
+                    elseif neb.savedHumanoid == humanoid then
+                        humanoid.PlatformStand = neb.savedPlatformStand == true
+                        humanoid.WalkSpeed = neb.savedWalkSpeed or 16
                     end
                     setStatus(neb.mode .. ' - ' .. neb.status)
                 end
@@ -499246,10 +499648,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                 local mainDep = nebulaBox:AddDependencyBox()
                 C.Mode = addDropdown(mainDep, NEB .. 'Mode', {
                     Text = 'Counter Mode',
-                    Values = { 'ue counter', 'Kicia counter', 'Solix counter' },
+                    Values = { 'ue counter', 'Kicia counter', 'Solix counter', 'HvH counter' },
                     Default = 1,
                     Multi = false,
-                    Tooltip = 'ue counter = void mode. Kicia / Solix = fly and drop cycle.',
+                    Tooltip = 'ue = void cycle. Kicia / Solix = fly-drop. HvH = anti-resolver quantum path.',
                 })
                 statusLabel = mainDep:AddLabel('Status: off', true)
 
@@ -499257,6 +499659,20 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                 local ueDep = mainDep:AddDependencyBox()
                 C.VoidSpeed = addSlider(ueDep, NEB .. 'VoidSpeed', {
                     Text = 'Void Speed', Default = 3000, Min = 0, Max = 20000,
+                })
+
+                local hvhDep = mainDep:AddDependencyBox()
+                C.HvhSwitchMs = addSlider(hvhDep, NEB .. 'HvhSwitchMs', {
+                    Text = 'HvH Switch Rate', Default = 85, Min = 8, Max = 500, Suffix = ' ms',
+                })
+                C.HvhRadius = addSlider(hvhDep, NEB .. 'HvhRadius', {
+                    Text = 'HvH Radius', Default = 2500, Min = 100, Max = 10000, Suffix = ' studs',
+                })
+                C.HvhVertical = addSlider(hvhDep, NEB .. 'HvhVertical', {
+                    Text = 'HvH Vertical Range', Default = 6000, Min = 500, Max = 30000, Suffix = ' studs',
+                })
+                C.HvhVelocitySpoof = addSlider(hvhDep, NEB .. 'HvhVelocitySpoof', {
+                    Text = 'HvH Velocity Cap', Default = 20000, Min = 0, Max = 100000,
                 })
 
                 -- Kicia + Solix settings
@@ -499292,45 +499708,14 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                     Text = 'Stop Radius', Default = 30, Min = 5, Max = 100, Suffix = ' studs',
                 })
 
-                -- Legit / Bot values from the original Nebula Counter settings. They are
-                -- stored with the config; the counter modes do not read them yet.
-                C.Legits = addToggle(mainDep, NEB .. 'Legits', {
-                    Text = 'Legits', Default = true,
-                    Tooltip = 'Saved with the config. The counter modes do not read this yet.',
-                })
-                C.Bots = addToggle(mainDep, NEB .. 'Bots', {
-                    Text = 'Bots', Default = true,
-                    Tooltip = 'Saved with the config. The counter modes do not read this yet.',
-                })
-                C.MaxLegits = addSlider(mainDep, NEB .. 'MaxLegits', {
-                    Text = 'Max Legits', Default = 1, Min = 0, Max = 10,
-                })
-                C.LegitDelay = addSlider(mainDep, NEB .. 'LegitDelay', {
-                    Text = 'Legit Delay', Default = 3, Min = 0, Max = 30,
-                })
-                C.LegitStay = addSlider(mainDep, NEB .. 'LegitStay', {
-                    Text = 'Legit Stay', Default = 35, Min = 0, Max = 200,
-                })
-                C.LegitGap = addSlider(mainDep, NEB .. 'LegitGap', {
-                    Text = 'Legit Gap', Default = 50, Min = 0, Max = 200,
-                })
-                C.LegitLead = addSlider(mainDep, NEB .. 'LegitLead', {
-                    Text = 'Legit Lead', Default = 6, Min = 0, Max = 50,
-                })
-                C.BotStay = addSlider(mainDep, NEB .. 'BotStay', {
-                    Text = 'Bot Stay', Default = 35, Min = 0, Max = 200,
-                })
-                C.BotGap = addSlider(mainDep, NEB .. 'BotGap', {
-                    Text = 'Bot Gap', Default = 50, Min = 0, Max = 200,
-                })
-                C.BotLead = addSlider(mainDep, NEB .. 'BotLead', {
-                    Text = 'Bot Lead', Default = 6, Min = 0, Max = 50,
-                })
-
                 -- Show / hide rules (the library resizes the groupbox by itself)
                 mainDep:SetupDependencies({ { C.Enabled, true } })
                 ueDep:SetupDependencies({ { C.Mode, 'ue counter' } })
-                kiciaDep:SetupDependencies({ { C.Mode, 'Kicia counter' }, { C.Mode, 'Solix counter' } })
+                hvhDep:SetupDependencies({ { C.Mode, 'HvH counter' } })
+                kiciaDep:SetupDependencies({
+                    { C.Mode, 'Kicia counter' },
+                    { C.Mode, 'Solix counter' },
+                })
                 solixDep:SetupDependencies({ { C.Mode, 'Solix counter' } })
 
                 moveGroupboxToTop(characterTab, nebulaBox)
