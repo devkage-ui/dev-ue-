@@ -494204,7 +494204,7 @@ end
 -- Initialize the controller before the VM constructs the native toggle.
 startGodModeController()
 -- Fire Rate native-slider replacement (prototype).
--- Uses the existing Options.exploits_firerate slider. No additional UI is created.
+-- Keeps the existing Options.exploits_firerate slider and its original row intact.
 local function __yokai_install_native_firerate()
     local options = rawget(sharedEnv, 'Options')
     local slider = type(options) == 'table' and rawget(options, 'exploits_firerate')
@@ -494213,11 +494213,91 @@ local function __yokai_install_native_firerate()
         return
     end
 
-    -- Add the melee control through the Fire Rate slider so it inherits the
-    -- same Weapons groupbox and is placed directly beneath that row.
+    -- Recover the native groupbox captured by the Fire Rate closure. Creating
+    -- this as a slider add-on changes the Fire Rate row into a split layout.
+    -- Calling the captured builder directly creates a normal full-width row.
     local meleeSlider = type(options) == 'table' and rawget(options, 'exploits_melee_range') or nil
-    if type(meleeSlider) ~= 'table' and type(slider.AddSlider) == 'function' then
-        meleeSlider = slider:AddSlider('exploits_melee_range', {
+    if type(meleeSlider) == 'table' then
+        local fireHolder, meleeHolder = slider.HolderFrame, meleeSlider.HolderFrame
+        local nested = typeof(fireHolder) == 'Instance' and typeof(meleeHolder) == 'Instance'
+            and (fireHolder == meleeHolder
+                or meleeHolder:IsDescendantOf(fireHolder)
+                or fireHolder:IsDescendantOf(meleeHolder))
+        if nested and type(meleeSlider.Remove) == 'function' then
+            pcall(meleeSlider.Remove, meleeSlider)
+            meleeSlider = nil
+        end
+    end
+    local function getClosureValues(fn)
+        local values = {}
+        local readers = {
+            rawget(sharedEnv, 'getupvalues'),
+            type(debug) == 'table' and rawget(debug, 'getupvalues') or nil,
+        }
+        for _, reader in ipairs(readers) do
+            if type(reader) == 'function' then
+                local success, found = pcall(reader, fn)
+                if success and type(found) == 'table' then
+                    for _, value in pairs(found) do values[#values + 1] = value end
+                end
+            end
+        end
+        local singleReader = rawget(sharedEnv, 'getupvalue')
+            or (type(debug) == 'table' and rawget(debug, 'getupvalue'))
+        if type(singleReader) == 'function' then
+            for index = 1, 32 do
+                local success, name, value = pcall(singleReader, fn, index)
+                if not success or name == nil then break end
+                values[#values + 1] = value
+            end
+        end
+        return values
+    end
+    local function addFullWidthMeleeSlider(info)
+        if type(slider.AddSlider) ~= 'function' then return nil end
+        local builder, groupbox
+        for _, value in ipairs(getClosureValues(slider.AddSlider)) do
+            if type(value) == 'table' and value ~= slider then
+                local okAdd, addSlider = pcall(function() return value.AddSlider end)
+                local okResize, resize = pcall(function() return value.Resize end)
+                if okAdd and type(addSlider) == 'function' then builder = value end
+                if okResize and type(resize) == 'function' then groupbox = value end
+            end
+        end
+        if not builder or not groupbox then return nil end
+        local success, created = pcall(builder.AddSlider, groupbox, 'exploits_melee_range', info)
+        if not success or type(created) ~= 'table' then return nil end
+
+        -- Preserve the visible order, then insert the new row directly after Fire Rate.
+        local fireHolder, meleeHolder = slider.HolderFrame, created.HolderFrame
+        if typeof(fireHolder) == 'Instance' and typeof(meleeHolder) == 'Instance'
+            and fireHolder.Parent == meleeHolder.Parent and fireHolder.Parent
+        then
+            local parent = fireHolder.Parent
+            local rows = {}
+            for _, child in ipairs(parent:GetChildren()) do
+                if child:IsA('GuiObject') and child ~= meleeHolder then rows[#rows + 1] = child end
+            end
+            table.sort(rows, function(a, b)
+                if a.AbsolutePosition.Y ~= b.AbsolutePosition.Y then
+                    return a.AbsolutePosition.Y < b.AbsolutePosition.Y
+                end
+                return a.AbsolutePosition.X < b.AbsolutePosition.X
+            end)
+            local fireOrder = 0
+            for index, row in ipairs(rows) do
+                row.LayoutOrder = index * 2
+                if row == fireHolder then fireOrder = row.LayoutOrder end
+            end
+            meleeHolder.LayoutOrder = fireOrder + 1
+            local layout = parent:FindFirstChildWhichIsA('UIListLayout')
+            if layout then layout.SortOrder = Enum.SortOrder.LayoutOrder end
+            groupbox:Resize()
+        end
+        return created
+    end
+    if type(meleeSlider) ~= 'table' then
+        meleeSlider = addFullWidthMeleeSlider({
             Text = 'Melee Range',
             Default = 1,
             Min = 1,
@@ -494225,7 +494305,7 @@ local function __yokai_install_native_firerate()
             Rounding = 0,
             Compact = true,
             Suffix = '/20',
-            Tooltip = 'Multiplies the original melee reach.',
+            Tooltip = 'Extends melee reach and local melee hitboxes.',
         })
     end
 
@@ -494246,16 +494326,34 @@ local function __yokai_install_native_firerate()
         'Cooldown', 'RecoveryTime', 'ResetTime',
     }
     local meleeRangeFields = {
-        'MeleeRange', 'AttackRange', 'SwingRange', 'HitRange',
-        'HitboxRange', 'Reach', 'Range', 'HitboxSize', 'AttackHitboxSize',
+        'MeleeRange', 'AttackRange', 'SwingRange', 'HitRange', 'AttackDistance',
+        'HitboxRange', 'HitboxRadius', 'Reach', 'Range', 'Distance', 'Radius',
+        'HitboxSize', 'AttackHitboxSize', 'MeleeHitboxSize', 'CastSize',
     }
     local originals = {}
     local meleeOriginals = {}
+    local hitboxOriginals = setmetatable({}, { __mode = 'k' })
+    local meleeConnections = {}
 
-    local function isMeleeItem(data)
+    local function isMeleeItem(data, itemName)
         if type(data) ~= 'table' then return false end
         if data.Melee == true or data.IsMelee == true then return true end
         if data.MeleeCooldown ~= nil or data.SwingCooldown ~= nil then return true end
+        local names = { itemName, data.Name, data.DisplayName, data.Id, data.ID }
+        for _, value in ipairs(names) do
+            if type(value) == 'string' then
+                local lowered = string.lower(value)
+                if string.find(lowered, 'melee', 1, true)
+                    or string.find(lowered, 'knife', 1, true)
+                    or string.find(lowered, 'sword', 1, true)
+                    or string.find(lowered, 'bat', 1, true)
+                    or string.find(lowered, 'fist', 1, true)
+                    or string.find(lowered, 'scythe', 1, true)
+                then
+                    return true
+                end
+            end
+        end
         for _, field in ipairs({ 'Type', 'ItemType', 'WeaponType', 'Class', 'Category', 'Slot' }) do
             local value = data[field]
             if type(value) == 'string' then
@@ -494271,16 +494369,30 @@ local function __yokai_install_native_firerate()
         return data.AttackCooldown ~= nil and data.ShootCooldown == nil
     end
 
-    local function rememberMelee(data)
-        if not isMeleeItem(data) or meleeOriginals[data] then return false end
-        local original = {}
-        for _, field in ipairs(meleeRangeFields) do
-            local value = data[field]
-            if type(value) == 'number' or typeof(value) == 'Vector3' then
-                original[field] = value
+    local meleeFieldLookup = {}
+    for _, field in ipairs(meleeRangeFields) do
+        meleeFieldLookup[string.lower(field)] = true
+    end
+    local function rememberMelee(data, itemName)
+        if not isMeleeItem(data, itemName) or meleeOriginals[data] then return false end
+        local original, seen = {}, {}
+        local function scan(container, depth, meleeContext)
+            if type(container) ~= 'table' or seen[container] or depth > 5 then return end
+            seen[container] = true
+            for field, value in pairs(container) do
+                local key = type(field) == 'string' and string.lower((field:gsub('[^%w]', ''))) or ''
+                local context = meleeContext or key:find('melee', 1, true) ~= nil or key:find('hitbox', 1, true) ~= nil
+                local matches = meleeFieldLookup[key]
+                    or (context and (key == 'range' or key == 'reach' or key == 'distance' or key == 'radius' or key == 'size'))
+                if matches and (type(value) == 'number' or typeof(value) == 'Vector3') then
+                    original[#original + 1] = { container = container, field = field, value = value }
+                elseif type(value) == 'table' then
+                    scan(value, depth + 1, context)
+                end
             end
         end
-        if next(original) then
+        scan(data, 0, true)
+        if #original > 0 then
             meleeOriginals[data] = original
             return true
         end
@@ -494302,9 +494414,9 @@ local function __yokai_install_native_firerate()
         end
     end
     local items = itemsOrError
-    for _, data in pairs(items) do
+    for itemName, data in pairs(items) do
         remember(data)
-        rememberMelee(data)
+        rememberMelee(data, itemName)
     end
 
     -- Avoid redundant property writes; keep original values and late-added items supported.
@@ -494347,30 +494459,65 @@ local function __yokai_install_native_firerate()
 
     local lastMeleeMultiplier = 1
     local function restoreMeleeRange()
-        for data, original in pairs(meleeOriginals) do
-            for field, old in pairs(original) do
-                if data[field] ~= old then data[field] = old end
+        for _, original in pairs(meleeOriginals) do
+            for _, entry in ipairs(original) do
+                if entry.container[entry.field] ~= entry.value then
+                    entry.container[entry.field] = entry.value
+                end
             end
         end
+        for part, size in pairs(hitboxOriginals) do
+            if part.Parent then part.Size = size end
+        end
         lastMeleeMultiplier = 1
+    end
+
+    local function applyCharacterHitboxes(multiplier)
+        local player = game:GetService('Players').LocalPlayer
+        local character = player and player.Character
+        if not character then return end
+        for _, part in ipairs(character:GetDescendants()) do
+            if part:IsA('BasePart') then
+                local tool = part:FindFirstAncestorWhichIsA('Tool')
+                local lowered = string.lower(part.Name)
+                local isHitbox = tool and (
+                    string.find(lowered, 'hitbox', 1, true)
+                    or string.find(lowered, 'blade', 1, true) and part.Transparency >= 0.9
+                    or part.Transparency >= 0.98 and part.CanTouch
+                )
+                if isHitbox then
+                    local base = hitboxOriginals[part]
+                    if not base then
+                        base = part.Size
+                        hitboxOriginals[part] = base
+                    end
+                    local extension = math.max(0, multiplier - 1)
+                    part.Size = base + Vector3.new(extension * 2, extension * 2, extension * 2)
+                end
+            end
+        end
     end
 
     local function applyMeleeRange(value)
         local multiplier = math.clamp(math.floor((tonumber(value) or 1) + 0.5), 1, 20)
         local added = false
-        for _, data in pairs(items) do
+        for itemName, data in pairs(items) do
             if type(data) == 'table' and not meleeOriginals[data] then
-                if rememberMelee(data) then added = true end
+                if rememberMelee(data, itemName) then added = true end
             end
         end
-        if multiplier == lastMeleeMultiplier and not added then return end
-        for data, original in pairs(meleeOriginals) do
-            for field, old in pairs(original) do
-                local target = old * multiplier
-                if data[field] ~= target then data[field] = target end
+        if multiplier ~= lastMeleeMultiplier or added then
+            for _, original in pairs(meleeOriginals) do
+                for _, entry in ipairs(original) do
+                    local target = entry.value * multiplier
+                    if entry.container[entry.field] ~= target then
+                        entry.container[entry.field] = target
+                    end
+                end
             end
+            lastMeleeMultiplier = multiplier
         end
-        lastMeleeMultiplier = multiplier
+        applyCharacterHitboxes(multiplier)
     end
 
     -- Remove the original VM callback while retaining the exact native slider object,
@@ -494392,11 +494539,27 @@ local function __yokai_install_native_firerate()
         warn('[Yokai Melee Range] Failed to add the native Weapons slider')
     end
 
+    local player = game:GetService('Players').LocalPlayer
+    if player then
+        meleeConnections[#meleeConnections + 1] = player.CharacterAdded:Connect(function(character)
+            meleeConnections[#meleeConnections + 1] = character.DescendantAdded:Connect(function()
+                task.defer(applyCharacterHitboxes, lastMeleeMultiplier)
+            end)
+            task.defer(applyCharacterHitboxes, lastMeleeMultiplier)
+        end)
+        if player.Character then
+            meleeConnections[#meleeConnections + 1] = player.Character.DescendantAdded:Connect(function()
+                task.defer(applyCharacterHitboxes, lastMeleeMultiplier)
+            end)
+        end
+    end
+
     local library = rawget(sharedEnv, 'Library')
     if type(library) == 'table' and typeof(library.ScreenGui) == 'Instance' then
         library.ScreenGui.Destroying:Connect(function()
             restore()
             restoreMeleeRange()
+            for _, connection in ipairs(meleeConnections) do connection:Disconnect() end
         end)
     end
     sharedEnv.__YOKAI_NATIVE_FIRERATE_TEST = {
@@ -495085,6 +495248,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         local baitRoot, baitAnchorCFrame
                         local baitDecoyPos
                         local baitDecoyVelocity = Vector3.zero
+                        local baitSafeCFrame, baitSafeLinearVelocity, baitSafeAngularVelocity
                         local godFloorCache = nil
                         local lastClientState
                         local movementBridgePublishing = false
@@ -495689,7 +495853,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     else
                                         state.weaponKnown = knownMelee
                                     end
-                                    state.weaponScanAt = now + 0.10
+                                    state.weaponScanAt = now + 0.05
                                 end
 
                                 local enemyPosition = enemyRoot.Position
@@ -495927,6 +496091,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         local baitOffsetPrevious = Vector3.zero
                         local baitOffsetSampleAt = 0
                         local baitOffsetVelocity = Vector3.zero
+                        local baitThreatUrgency = 0
+                        local baitDodgeSide = 1
+                        local baitNextJukeAt = 0
+                        local baitLastThreatPlayer
 
                         local function resetBaitChase()
                             baitMeleeOffset = Vector3.zero
@@ -495937,6 +496105,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             baitOffsetPrevious = Vector3.zero
                             baitOffsetSampleAt = 0
                             baitOffsetVelocity = Vector3.zero
+                            baitThreatUrgency = 0
+                            baitDodgeSide = 1
+                            baitNextJukeAt = 0
+                            baitLastThreatPlayer = nil
                         end
 
                         local function updateBaitMeleeEvasion(localPosition, localVelocity)
@@ -496058,8 +496230,19 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             end
 
                             if threat then
+                                if baitLastThreatPlayer ~= threat.player then
+                                    baitLastThreatPlayer = threat.player
+                                    baitDodgeSide = (threat.player.UserId % 2 == 0) and 1 or -1
+                                    baitNextJukeAt = now
+                                end
+                                if now >= baitNextJukeAt and (threat.attackAnimation
+                                    or (tonumber(threat.distance) or math.huge) <= 15)
+                                then
+                                    baitDodgeSide = -baitDodgeSide
+                                    baitNextJukeAt = now + (threat.attackAnimation and 0.16 or 0.31)
+                                end
                                 baitLockedPlayer = threat.player
-                                baitLockUntil = now + 3.50
+                                baitLockUntil = now + 4.25
                             elseif baitLockedPlayer and now <= baitLockUntil then
                                 -- Keep following a locked rager through brief stops, swing
                                 -- animation gaps, and moments where they pass the old decoy point.
@@ -496111,6 +496294,15 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 else
                                     baitLockedPlayer = nil
                                 end
+                            end
+
+                            -- Locked targets can begin a swing during the fallback path above.
+                            -- Re-evaluate the juke here so that attack does not wait for the next scan.
+                            if threat and now >= baitNextJukeAt and (threat.attackAnimation
+                                or (tonumber(threat.distance) or math.huge) <= 12)
+                            then
+                                baitDodgeSide = -baitDodgeSide
+                                baitNextJukeAt = now + (threat.attackAnimation and 0.16 or 0.31)
                             end
 
                             if threat and threat.root and threat.root.Parent then
@@ -496170,19 +496362,22 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     baitTravelDirection = chaseDirection
 
                                     local lateral = Vector3.new(-chaseDirection.Z, 0, chaseDirection.X)
-                                    local side = (threat.player.UserId % 2 == 0) and 1 or -1
+                                    local side = baitDodgeSide
                                     local speed = motionSpeed
                                     -- Keep the bait decoy at a realistic lure distance so pursuers
                                     -- actually chase it, then step/strafe out of range on swing.
-                                    local leadDistance = math.clamp(
-                                        18 + speed * 0.65,
-                                        16, 48
-                                    )
+                                    local leadDistance = math.clamp(20 + speed * 0.78, 18, 56)
                                     if threat.attackAnimation then
-                                        leadDistance = math.min(leadDistance + 16, 64)
+                                        leadDistance = math.min(leadDistance + 22, 76)
                                     end
-                                    local strafeOffset = math.sin(now * 6) * 8 + side * 6
-                                    local dodgeDropY = (threat.attackAnimation or (tonumber(threat.distance) or 999) <= 12) and -3 or 0  -- kept inside the safe underground band (was -12)
+                                    local wave = math.sin(now * 10.7 + threat.player.UserId * 0.013) * 7
+                                        + math.sin(now * 4.1 + 1.7) * 4
+                                    local strafeOffset = side * (12 + wave)
+                                    if threat.attackAnimation then
+                                        strafeOffset += side * 15
+                                    end
+                                    local dodgeDropY = (threat.attackAnimation
+                                        or (tonumber(threat.distance) or 999) <= 10) and -2.5 or 0
                                     local baitTarget = enemyPosition
                                         + chaseDirection * leadDistance
                                         + lateral * strafeOffset
@@ -496191,10 +496386,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                         dodgeDropY,
                                         baitTarget.Z - localPosition.Z
                                     )
-                                    if targetOffset.Magnitude > 95 then
+                                    if targetOffset.Magnitude > 110 then
                                         local flat = Vector3.new(targetOffset.X, 0, targetOffset.Z)
                                         if flat.Magnitude > 0.01 then
-                                            flat = flat.Unit * 95
+                                            flat = flat.Unit * 110
                                         end
                                         targetOffset = Vector3.new(flat.X, dodgeDropY, flat.Z)
                                     end
@@ -496202,9 +496397,11 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     local urgency = math.clamp(
                                         (105 - (tonumber(threat.distance) or 105)) / 105, 0, 1
                                     )
+                                    if threat.attackAnimation then urgency = 1 end
+                                    baitThreatUrgency = math.max(baitThreatUrgency * 0.72, urgency)
                                     local blend = math.clamp(
-                                        0.28 + urgency * 0.18 + (threat.attackAnimation and 0.14 or 0),
-                                        0.28, 0.60
+                                        0.42 + urgency * 0.27 + (threat.attackAnimation and 0.15 or 0),
+                                        0.42, 0.84
                                     )
                                     baitMeleeOffset = baitMeleeOffset:Lerp(targetOffset, blend)
                                     baitMeleeLastThreatAt = now
@@ -496215,18 +496412,33 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             -- enemy (including gunners) or orbit a decoy offset away from
                             -- your real body with periodic dodge dips so shots/melee miss.
                             local age = now - baitMeleeLastThreatAt
-                            if age <= 1.75 then
+                            if age <= 0.65 then
                                 return baitMeleeOffset
                             end
-                            local nearestEnemyRoot, nearestEnemyDist
+                            baitThreatUrgency *= 0.86
+                            local nearestEnemyRoot, nearestEnemyDist, nearestEnemyPlayer
+                            local bestAimScore = -math.huge
                             for _, player in ipairs(players:GetPlayers()) do
                                 if player ~= localPlayer and player.Character then
                                     local eHum = player.Character:FindFirstChildOfClass('Humanoid')
                                     local eRoot = player.Character:FindFirstChild('HumanoidRootPart')
                                     if eHum and eRoot and eHum.Health > 0 then
                                         local d = (eRoot.Position - localPosition).Magnitude
-                                        if d <= 250 and (not nearestEnemyDist or d < nearestEnemyDist) then
-                                            nearestEnemyRoot, nearestEnemyDist = eRoot, d
+                                        if d <= 300 then
+                                            local fromEnemy = Vector3.new(
+                                                referencePosition.X - eRoot.Position.X, 0,
+                                                referencePosition.Z - eRoot.Position.Z
+                                            )
+                                            local look = eRoot.CFrame.LookVector
+                                            local flatLook = Vector3.new(look.X, 0, look.Z)
+                                            local aimDot = fromEnemy.Magnitude > 0.01 and flatLook.Magnitude > 0.01
+                                                and flatLook.Unit:Dot(fromEnemy.Unit) or -1
+                                            local armed = findMeleeWeapon(player.Character) ~= nil
+                                            local aimScore = aimDot * 120 - d * 0.16 + (armed and 24 or 0)
+                                            if aimScore > bestAimScore then
+                                                bestAimScore = aimScore
+                                                nearestEnemyRoot, nearestEnemyDist, nearestEnemyPlayer = eRoot, d, player
+                                            end
                                         end
                                     end
                                 end
@@ -496240,23 +496452,29 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 )
                                 local dir = toEnemy.Magnitude > 0.01 and toEnemy.Unit or Vector3.new(0, 0, 1)
                                 local sideVec = Vector3.new(-dir.Z, 0, dir.X)
-                                local strafe = math.sin(now * 7.5) * 16
-                                local forward = math.min(nearestEnemyDist * 0.45, 26)
-                                local flickerY = (math.sin(now * 14) > 0.35) and -14 or 0
+                                local pattern = nearestEnemyPlayer and nearestEnemyPlayer.UserId * 0.017 or 0
+                                local strafe = math.sin(now * 9.3 + pattern) * 19
+                                    + math.sin(now * 3.7 + pattern * 2) * 8
+                                local forward = math.clamp(nearestEnemyDist * 0.34, 12, 32)
+                                local aimed = bestAimScore > 62
+                                if aimed then
+                                    baitThreatUrgency = math.max(baitThreatUrgency, 0.72)
+                                    strafe *= 1.35
+                                end
+                                local flickerY = aimed and ((math.floor(now * 5) % 2 == 0) and 4 or -2) or 0
                                 idleOffset = dir * forward + sideVec * strafe + Vector3.new(0, flickerY, 0)
                             else
                                 local orbitAngle = now * 3.5
                                 idleOffset = Vector3.new(math.cos(orbitAngle) * 26, 0, math.sin(orbitAngle) * 26)
                             end
-                            if age < 3.25 then
-                                return baitMeleeOffset:Lerp(idleOffset, (age - 1.75) / 1.5)
+                            if age < 1.25 then
+                                return baitMeleeOffset:Lerp(idleOffset, (age - 0.65) / 0.60)
                             end
                             baitMeleeOffset = idleOffset
                             baitLockedPlayer = nil
                             baitLockUntil = -math.huge
                             baitTravelDirection = nil
-                            baitOffsetPrevious = Vector3.zero
-                            baitOffsetVelocity = Vector3.zero
+                            baitLastThreatPlayer = nil
                             return baitMeleeOffset
                         end
 
@@ -496355,8 +496573,32 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     baitDecoyPos = nil
                                     baitDecoyVelocity = Vector3.zero
                                     baitAnchorCFrame = baseCFrame
+                                    baitSafeCFrame = nil
+                                    baitSafeLinearVelocity = nil
+                                    baitSafeAngularVelocity = nil
                                 end
                                 baitAnchorCFrame = baseCFrame or baitAnchorCFrame or root.CFrame
+                                do
+                                    local realFloor = sampleUndergroundGround(position, 20, 160)
+                                    local killHeight = serverKillPlane()
+                                    local aboveKillPlane = not isFiniteNumber(killHeight)
+                                        or position.Y >= killHeight + 96
+                                    if isFiniteNumber(realFloor) and aboveKillPlane
+                                        and position.Y >= realFloor - 4
+                                        and position.Y <= realFloor + 40
+                                    then
+                                        baitSafeCFrame = baseCFrame
+                                        baitSafeLinearVelocity = root.AssemblyLinearVelocity
+                                        baitSafeAngularVelocity = root.AssemblyAngularVelocity
+                                    end
+                                    -- The normal shutdown path restores lastClientState. Keep that
+                                    -- snapshot pinned to the last verified surface while baiting.
+                                    if baitSafeCFrame and lastClientState then
+                                        lastClientState.cframe = baitSafeCFrame
+                                        lastClientState.linearVelocity = baitSafeLinearVelocity or Vector3.zero
+                                        lastClientState.angularVelocity = baitSafeAngularVelocity or Vector3.zero
+                                    end
+                                end
                                 local baitOffset = updateBaitMeleeEvasion(position, root.AssemblyLinearVelocity)
                                 -- Lure: place the decoy a configurable distance in front of the body,
                                 -- raised or lowered by the height slider.
@@ -496374,7 +496616,11 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 do
                                     -- Move the decoy toward the lure spot at the configured speed.
                                     local dt = math.clamp(tonumber(deltaTime) or 0, 0, 0.1)
-                                    local speed = getGodModeOption('ragebot_bait_speed', 60, 1, 300)
+                                    local configuredSpeed = getGodModeOption('ragebot_bait_speed', 60, 1, 300)
+                                    local speed = math.max(
+                                        configuredSpeed,
+                                        72 + math.clamp(baitThreatUrgency, 0, 1) * 168
+                                    )
                                     local stepLimit = dt * speed
                                     if not baitDecoyPos or (baitDecoyPos - baitPosition).Magnitude > 250 then
                                         baitDecoyPos = baitPosition
@@ -496389,7 +496635,9 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                             -- made the lure look artificial while retaining the configured cap.
                                             local desiredVelocity = toGo.Unit * speed
                                             local velocityDelta = desiredVelocity - baitDecoyVelocity
-                                            local maxVelocityDelta = 240 * dt
+                                            local maxVelocityDelta = (
+                                                340 + math.clamp(baitThreatUrgency, 0, 1) * 760
+                                            ) * dt
                                             if velocityDelta.Magnitude > maxVelocityDelta and maxVelocityDelta > 0 then
                                                 velocityDelta = velocityDelta.Unit * maxVelocityDelta
                                             end
@@ -496436,10 +496684,27 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 end
                                 return movementBridgePublishing
                             end
+                            if baitRoot == root and baitSafeCFrame then
+                                local currentFloor = sampleUndergroundGround(root.Position, 24, 160)
+                                local killHeight = serverKillPlane()
+                                local outsideSafeBand = not isFiniteNumber(currentFloor)
+                                    or root.Position.Y < currentFloor - 5.5
+                                    or (isFiniteNumber(killHeight) and root.Position.Y < killHeight + 96)
+                                if outsideSafeBand then
+                                    pcall(function()
+                                        root.CFrame = baitSafeCFrame
+                                        root.AssemblyLinearVelocity = baitSafeLinearVelocity or Vector3.zero
+                                        root.AssemblyAngularVelocity = baitSafeAngularVelocity or Vector3.zero
+                                    end)
+                                end
+                            end
                             clearBackgroundServer('baiting')
                             baitRoot, baitAnchorCFrame = nil, nil
                             baitDecoyPos = nil
                             baitDecoyVelocity = Vector3.zero
+                            baitSafeCFrame = nil
+                            baitSafeLinearVelocity = nil
+                            baitSafeAngularVelocity = nil
                             resetBaitChase()
 
                             -- God Mode uses the earlier surface-guarded below-floor position.
@@ -498249,7 +498514,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         local theme=addDropdown(dragonSettings,'DE_DragonTheme',{
                             Values=names,Default=1,Multi=false,Text='Theme',Callback=swap})
                         if theme then swap(theme.Value) end
-                        slider('Size','Dragon Size','scale',.2,2,1,'x',2)
+                        slider('Size','Dragon Size','scale',.2,20,1,'x',2)
                         slider('Glow','Glow','glow',0,100,.01,'%')
                         slider('FlightRange','Patrol Range','range',25,500,1,' studs')
                         slider('FlightHeight','Flight Height','height',6,420,1,' studs')
