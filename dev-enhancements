@@ -278,6 +278,24 @@ local function __step(id)
 end
 
 local Native = {}
+local function registerMovementIndicators(box, title)
+    if type(title) ~= 'string' or title:lower() ~= 'indicators' then return box end
+    if control.indicator_god_mode then return box end
+    local function addMode(id, name)
+        control[id] = box:AddToggle(id, { Text = name, Default = true })
+        local style = box:AddDropdown(id .. '_style', {
+            Text = name .. ' Style', Values = { 'text', 'status' },
+            Multi = true, AllowNull = true, Default = {},
+        })
+        control[id .. '_style'] = style
+        if style and type(style.SetValue) == 'function' then
+            style:SetValue({ text = true, status = true })
+        end
+    end
+    addMode('indicator_god_mode', 'God Mode')
+    addMode('indicator_baiting', 'Baiting')
+    return box
+end
 local Backend = {}
 
 local function buildApplication()
@@ -4103,6 +4121,7 @@ function Native.tabBox(captures)
             panel.Container = value024
             tabContainer.Tabs[value015] = panel
             setmetatable(panel, capture05)
+            registerMovementIndicators(panel, value015)
             -- God Mode and Baiting use native UE toggles with unassigned key pickers.
             -- The KeyPicker's built-in "..." value is the blank/unbound state.
             if type(value015) == 'string' and value015:lower() == 'ragebot' then
@@ -4314,10 +4333,11 @@ function Native.tab(captures)
             }
         end
         function tab:AddLeftGroupbox(value038)
-            return self:AddGroupbox({ Side = 1, Name = value038 })
+            return registerMovementIndicators(self:AddGroupbox({ Side = 1, Name = value038 }), value038)
         end
         function tab:AddRightGroupbox(value040)
             local group = self:AddGroupbox({ Side = 2, Name = value040 })
+            registerMovementIndicators(group, value040)
             if type(value040) == 'string' and value040:lower() == 'character' then
                 local originalAddToggle = group.AddToggle
                 if type(originalAddToggle) == 'function' then
@@ -5177,6 +5197,7 @@ function Native.drawing(captures)
                                         self._frame.Position = value026(value097.X, value097.Y)
                                     elseif value096 == 'Text' then
                                         self._frame.Text = value097
+                                        if value097:lower() == 'ragebot' then control.rageIndicatorText = self end
 
                                         self:_updateTextBounds()
                                     elseif value096 == 'Transparency' then
@@ -5559,6 +5580,7 @@ function Native.drawing(captures)
 
             setreadonly(value012, true)
             setreadonly(value012.Fonts, true)
+            control.indicatorDrawing = value012
 
             return value012
         end
@@ -6932,6 +6954,7 @@ function Native.recovered65_T(captures)
 end
 function Native.recovered66_b(captures)
     local capture00 = captures[0]
+    control.indicatorFonts = capture00
 
     return function(value003, value004)
         local value005 = capture00[value004]
@@ -494070,6 +494093,10 @@ function Backend.loadProgramData()
 end
 
 -- Exact native Toggle/Slider binding; visible-only, shared observers, no Heartbeat.
+local function recordIndicatorResult(key, ok)
+    control[key] = ok == true
+    control[key .. 'At'] = os.clock()
+end
 local function startGodModeController()
     local env = getgenv and getgenv() or _G
     local previousSetter = type(env) == 'table' and rawget(env, '__YUREI_GOD_SET') or nil
@@ -494178,6 +494205,7 @@ local function startGodModeController()
         root = nil
         stickyVoidCFrame, stickyAxis = nil, nil
         env.__YUREI_GOD_NATIVE_ACTIVE = false
+        control.hideResultAt = nil
         env.__YUREI_GOD_NATIVE_BRIDGE = false
     end
     env.__YUREI_GOD_SET = function(value)
@@ -494205,6 +494233,7 @@ local function startGodModeController()
             local current = character and character:FindFirstChild('HumanoidRootPart')
             local humanoid = character and character:FindFirstChildOfClass('Humanoid')
             if not current or not humanoid or humanoid.Health <= 0 then
+                control.hideResultAt = nil
                 clearBridge()
                 root = nil
                 stickyVoidCFrame, stickyAxis = nil, nil
@@ -494228,6 +494257,7 @@ local function startGodModeController()
                     bridgePublishing = true
                     activeBridge = bridge
                     env.__YUREI_GOD_NATIVE_BRIDGE = true
+                    recordIndicatorResult('hideResult', true)
                     return
                 end
             end
@@ -494242,11 +494272,12 @@ local function startGodModeController()
                 linearVelocity = root.AssemblyLinearVelocity,
                 angularVelocity = root.AssemblyAngularVelocity,
             }
-            pcall(function()
+            local wrote = pcall(function()
                 root.CFrame = stickyVoidCFrame
                 root.AssemblyLinearVelocity = Vector3.zero
                 root.AssemblyAngularVelocity = Vector3.zero
             end)
+            recordIndicatorResult('hideResult', wrote)
         end)
     end
     local lib = rawget(env, 'Library')
@@ -495326,6 +495357,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         local baitRoot, baitAnchorCFrame
                         local baitDecoyPos
                         local baitDecoyVelocity = Vector3.zero
+                        local baitDecoyLastAt = 0
                         local baitSafeCFrame, baitSafeLinearVelocity, baitSafeAngularVelocity
                         local godFloorCache = nil
                         local lastClientState
@@ -496572,6 +496604,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     )
                                     baitMeleeOffset = baitMeleeOffset:Lerp(targetOffset, blend)
                                     baitMeleeLastThreatAt = now
+                                    control.baitIndicatorPlayer = threat.player
                                 end
                             end
 
@@ -496619,6 +496652,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             end
                             local idleOffset
                             if nearestEnemyRoot then
+                                control.baitIndicatorPlayer = nearestEnemyPlayer
                                 local toEnemy = Vector3.new(
                                     nearestEnemyRoot.Position.X - localPosition.X,
                                     0,
@@ -496764,6 +496798,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     baitRoot = root
                                     baitDecoyPos = nil
                                     baitDecoyVelocity = Vector3.zero
+                                    baitDecoyLastAt = 0
                                     baitAnchorCFrame = baseCFrame
                                     baitSafeCFrame = nil
                                     baitSafeLinearVelocity = nil
@@ -496811,6 +496846,14 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 do
                                     -- Move the decoy toward the lure spot at the configured speed.
                                     local dt = math.clamp(tonumber(deltaTime) or 0, 0, 0.1)
+                                    local now = os.clock()
+                                    -- A long scheduler stall invalidates the previous velocity sample;
+                                    -- restarting from the current lure point prevents a post-stall jump.
+                                    if baitDecoyLastAt > 0 and now - baitDecoyLastAt > 0.25 then
+                                        baitDecoyPos = baitPosition
+                                        baitDecoyVelocity = Vector3.zero
+                                    end
+                                    baitDecoyLastAt = now
                                     local configuredSpeed = getGodModeOption('ragebot_bait_speed', 60, 1, 300)
                                     local speed = math.max(
                                         configuredSpeed,
@@ -496905,6 +496948,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             baitRoot, baitAnchorCFrame = nil, nil
                             baitDecoyPos = nil
                             baitDecoyVelocity = Vector3.zero
+                            baitDecoyLastAt = 0
                             baitSafeCFrame = nil
                             baitSafeLinearVelocity = nil
                             baitSafeAngularVelocity = nil
@@ -497239,6 +497283,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                         refreshMovementVoidProtection()
                                         if not activeMovementModes then
                                             movementBridgePublishing = false
+                                            genv.__UE_MOVEMENT_BRIDGE_PUBLISHING = false
                                             godFloorCache = nil
                                             restoreLastClientPosition()
                                             restoreCharacterVisibility()
@@ -497251,8 +497296,17 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                             clearBackgroundServer('baiting')
                                             return
                                         end
+                                        control.baitIndicatorPlayer = nil
                                         local stepOk, published = pcall(step, activeGod, activeUnderground, activeBaiting, deltaTime)
+                                        if activeBaiting and not activeGod then
+                                            local target = control.baitIndicatorPlayer
+                                            control.baitResultCharacter = target and target.Character
+                                            recordIndicatorResult('baitResult', stepOk and published == true)
+                                        elseif activeGod and not rawget(genv, '__YUREI_GOD_NATIVE_ACTIVE') then
+                                            recordIndicatorResult('hideResult', stepOk and published == true)
+                                        end
                                         movementBridgePublishing = stepOk and published == true
+                                        genv.__UE_MOVEMENT_BRIDGE_PUBLISHING = movementBridgePublishing
                                         if not stepOk and not godModeStepErrorWarned then
                                             godModeStepErrorWarned = true
                                             warn('[DevKage Movement] God Mode/Underground update failed: ' .. tostring(published))
@@ -497264,6 +497318,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 resetGodModeCycle()
                                 godFloorCache = nil
                                 movementBridgePublishing = false
+                                genv.__UE_MOVEMENT_BRIDGE_PUBLISHING = false
                                 restoreLastClientPosition()
                                 restoreCharacterVisibility()
                                 setUndergroundCameraActive(false)
@@ -497284,6 +497339,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             lastClientState = nil
                             godFloorCache = nil
                             movementBridgePublishing = false
+                            genv.__UE_MOVEMENT_BRIDGE_PUBLISHING = false
                             undergroundVirtualCFrame = nil
                             undergroundCharacter = nil
                             setUndergroundCameraActive(false)
@@ -501530,6 +501586,307 @@ do
         end
         warn('[MUE Self ESP] ESP Options tabbox was not available; controls were not added.')
     end)
+end
+
+-- Use the shared indicator font even before the ragebot has been displayed.
+do
+    local library = control.library or sharedEnv.Library
+    local rows = {
+        { 'indicator_god_mode', 'ragebot_god_mode', 'hiding in void', 'hide' },
+        { 'indicator_baiting', 'ragebot_baiting', 'baiting enemy', 'bait' },
+    }
+    local connection, busy, closed
+    local players = game:GetService('Players')
+    local function hasPlayer(key)
+        local player = control[key .. 'IndicatorPlayer']
+        local character = control[key .. 'ResultCharacter']
+        if not player or player == players.LocalPlayer or player.Parent ~= players
+            or not character or player.Character ~= character or not character.Parent then return false end
+        local humanoid = character:FindFirstChildOfClass('Humanoid')
+        return humanoid and humanoid.Health > 0
+    end
+    local function cleanup()
+        closed = true
+        if connection then connection:Disconnect() connection = nil end
+        for _, row in ipairs(rows) do
+            for _, key in ipairs({ 'text', 'status' }) do
+                local label = row[key]
+                if label and label.__OBJECT_EXISTS then label:Destroy() end
+                row[key] = nil
+            end
+        end
+    end
+    local function refresh()
+        if control.stopped then cleanup() return end
+        local toggles = sharedEnv.Toggles or {}
+        local options = sharedEnv.Options or {}
+        local function value(id, default)
+            local option = options[id] or control[id]
+            if option and option.Value ~= nil then return option.Value end
+            return default
+        end
+        local camera = workspace.CurrentCamera
+        local anchor = control.rageIndicatorText
+        if anchor and not anchor.__OBJECT_EXISTS then anchor = nil end
+        local position = camera and camera.ViewportSize * 0.5 + Vector2.new(
+            tonumber(value('indicator_offset_x', 0)) or 0,
+            tonumber(value('indicator_offset_y', 25)) or 25)
+        local fontName = value('indicator_font', 'proggy tiny')
+        local font = control.indicatorFonts and control.indicatorFonts[fontName]
+        local size = font and font.size or (fontName == 'proggy tiny' and 10 or 14)
+        local face = font and font.font
+        if anchor then
+            size = anchor._frame and anchor._frame.TextSize or anchor.Size
+            face = anchor.FontFace
+            if camera and anchor.Visible then position = anchor.Position end
+        end
+        local style = value('indicator_text_style', 'lower')
+        local step = size + 3
+        local offset = 0
+        if anchor and anchor.Visible then
+            local parts = value('indicator_ragebot_style', {})
+            offset = parts.status and 2 or 1
+        elseif toggles.indicator_ammo and toggles.indicator_ammo.Value then
+            offset = 1
+        end
+        local function line(row, key, show, text, color)
+            if closed then return end
+            local label = row[key]
+            if not show or not position or not control.indicatorDrawing then
+                if label and label.__OBJECT_EXISTS then label.Visible = false end
+                return
+            end
+            if not label or not label.__OBJECT_EXISTS then
+                label = control.indicatorDrawing.new('Text')
+                row[key] = label
+            end
+            label.Center = not anchor or anchor.Center
+            label.Outline = not anchor or anchor.Outline
+            if anchor then label.OutlineColor = anchor.OutlineColor end
+            label.Size = size
+            if face then label.FontFace = face end
+            label.Color = color
+            label.RichText = row.rich
+            label.Text = text
+            if closed then return end
+            label.Position = position + Vector2.new(0, step * offset)
+            label.Visible = true
+            offset = offset + 1
+        end
+        for _, row in ipairs(rows) do
+            local enabled = toggles[row[1]] or control[row[1]]
+            local mode = toggles[row[2]]
+            local active = enabled and enabled.Value and mode and mode.Value
+            local parts = value(row[1] .. '_style', { text = true, status = true })
+            local key = row[4] .. 'Result'
+            local stamp = control[key .. 'At']
+            if not mode or not mode.Value then control[key .. 'At'] = nil end
+            local status
+            if active and parts.status and stamp and os.clock() - stamp <= 0.5 then
+                if not control[key] then
+                    status = row[4] .. ' unsuccessful'
+                elseif hasPlayer(row[4]) then
+                    status = row[4] .. ' successful'
+                end
+            end
+            local title = row[3]
+            if style == 'upper' then title, status = title:upper(), status and status:upper() end
+            local color = value('indicator_ragebot_text_color', library.AccentColor or Color3.new(1,1,1))
+            local statusColor = value('indicator_ragebot_status_color', Color3.new(1,1,1))
+            row.rich = parts.text == true and status ~= nil
+            if row.rich then
+                title = title .. ': <font color="#' .. statusColor:ToHex() .. '">' .. status .. '</font>'
+            elseif status then
+                title, color = status, statusColor
+            end
+            line(row, 'text', active and (parts.text or status ~= nil), title, color)
+        end
+    end
+    if library and library.ScreenGui then
+        library.ScreenGui.Destroying:Connect(cleanup)
+        local lastError
+        connection = game:GetService('RunService').RenderStepped:Connect(function()
+            -- Measuring a changed font can yield across render frames.
+            if closed or busy then return end
+            busy = true
+            local ok, err = pcall(refresh)
+            busy = false
+            if not ok and err ~= lastError then
+                lastError = err
+                warn('[Movement indicators] ' .. tostring(err))
+            end
+        end)
+    end
+end
+
+-- Ragebot stability layer. The native shooter remains responsible for firing;
+-- this layer supplies a validated, hysteresis-locked target and prevents target
+-- churn when players cross the FOV boundary or briefly respawn.
+do
+    local env = (type(getgenv) == 'function' and getgenv()) or _G
+    local oldStop = rawget(env, '__UE_RAGEBOT_STABILITY_TEARDOWN')
+    if type(oldStop) == 'function' then pcall(oldStop) end
+
+    local players = game:GetService('Players')
+    local runService = game:GetService('RunService')
+    local localPlayer = players.LocalPlayer
+    local lockedPlayer, lockedScore, lockedAt, lastCharacter, lockedSnapshot
+    local connection
+
+    local function optionNumber(name, fallback, minimum, maximum)
+        local options = rawget(env, 'Options') or {}
+        local option = type(options) == 'table' and options[name] or nil
+        local value = option and tonumber(option.Value) or fallback
+        if type(value) ~= 'number' or value ~= value or value == math.huge or value == -math.huge then
+            value = fallback
+        end
+        return math.clamp(value, minimum, maximum)
+    end
+
+    local function optionValue(name)
+        local options = rawget(env, 'Options') or {}
+        local option = type(options) == 'table' and options[name] or nil
+        return option and option.Value
+    end
+
+    local function isPriorityTarget(player)
+        local value = optionValue('ragebot_priority_targets')
+        if type(value) ~= 'table' then return false end
+        return value[player.Name] == true or value[tostring(player.UserId)] == true
+    end
+
+    local function aliveRoot(player)
+        local character = player and player.Character
+        local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+        local root = character and character:FindFirstChild('HumanoidRootPart')
+        if not humanoid or humanoid.Health <= 0 or not root then return nil, nil end
+        return character, root
+    end
+
+    local function enemy(player)
+        if not player or player == localPlayer then return false end
+        if localPlayer.Team and player.Team then return localPlayer.Team ~= player.Team end
+        if localPlayer.TeamColor and player.TeamColor then return localPlayer.TeamColor ~= player.TeamColor end
+        return true
+    end
+
+    local function visible(origin, point, character)
+        local direction = point - origin
+        if direction.Magnitude <= 0.01 then return true end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { localPlayer.Character }
+        local hit = workspace:Raycast(origin, direction, params)
+        return not hit or hit.Instance:IsDescendantOf(character)
+    end
+
+    local function candidate(player, camera, origin, maxDistance, visibleOnly)
+        if not enemy(player) then return nil end
+        local character, root = aliveRoot(player)
+        if not character then return nil end
+        local requestedPart = optionValue('targeting_part')
+        local part = type(requestedPart) == 'string' and character:FindFirstChild(requestedPart)
+            or character:FindFirstChild('Head') or character:FindFirstChild('UpperTorso') or root
+        local distance = (part.Position - origin).Magnitude
+        if distance > maxDistance then return nil end
+        if visibleOnly and not visible(origin, part.Position, character) then return nil end
+        local velocity = part.AssemblyLinearVelocity
+        if velocity.Magnitude > 500 then velocity = velocity.Unit * 500 end
+        -- Lead the hit point without trusting the target's replicated velocity forever.
+        local lead = math.clamp(0.045 + distance / 3200, 0.045, 0.18)
+        local predicted = part.Position + velocity * lead
+        local screen, onScreen = camera:WorldToViewportPoint(predicted)
+        if not onScreen or screen.Z <= 0 then return nil end
+        local viewport = camera.ViewportSize
+        local centerDistance = (Vector2.new(screen.X, screen.Y) - viewport * 0.5).Magnitude
+        local score = distance + centerDistance * 0.35
+        if isPriorityTarget(player) then score -= math.min(distance * 0.35, 90) end
+        return {
+            player = player,
+            part = part,
+            score = score,
+            position = predicted,
+            velocity = velocity,
+            cframe = CFrame.lookAt(predicted, predicted + part.CFrame.LookVector),
+        }
+    end
+
+    local function update()
+        local character, root = aliveRoot(localPlayer)
+        if character ~= lastCharacter then
+            lockedPlayer, lockedScore, lockedAt = nil, nil, 0
+            lockedSnapshot = nil
+            lastCharacter = character
+        end
+        local enabled = rawget(env, 'Toggles')
+            and rawget(env.Toggles, 'ragebot_enabled')
+            and env.Toggles.ragebot_enabled.Value == true
+        if not enabled or not root or not workspace.CurrentCamera then
+            lockedPlayer, lockedScore = nil, nil
+            lockedSnapshot = nil
+            env.__UE_RAGEBOT_STABLE_TARGET = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_PART = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_CFRAME = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_POSITION = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_VELOCITY = nil
+            return
+        end
+        local camera = workspace.CurrentCamera
+        local maxDistance = optionNumber('targeting_maxdistance', 250, 1, 2000)
+        local visibleOnly = not (rawget(env, 'Toggles').targeting_visibleonly
+            and env.Toggles.targeting_visibleonly.Value == false)
+        local best
+        for _, player in ipairs(players:GetPlayers()) do
+            local item = candidate(player, camera, root.Position, maxDistance, visibleOnly)
+            if item and (not best or item.score < best.score) then best = item end
+        end
+
+        local locked = lockedPlayer and candidate(lockedPlayer, camera, root.Position, maxDistance * 1.25, visibleOnly)
+        local now = os.clock()
+        if not locked and lockedSnapshot and now - lockedAt < 0.18 then
+            local snapshotCharacter = aliveRoot(lockedSnapshot.player)
+            if snapshotCharacter then locked = lockedSnapshot end
+        end
+        if locked and (not best or locked.score <= best.score * 1.30 or now - lockedAt < 0.20) then
+            best = locked
+        elseif best and (not lockedPlayer or best.player ~= lockedPlayer or best.score < (lockedScore or math.huge) * 0.88) then
+            lockedPlayer, lockedAt = best.player, now
+        end
+        if best then
+            lockedPlayer, lockedScore = best.player, best.score
+            lockedSnapshot = best
+            env.__UE_RAGEBOT_STABLE_TARGET = best.player
+            env.__UE_RAGEBOT_STABLE_TARGET_PART = best.part
+            env.__UE_RAGEBOT_STABLE_TARGET_CFRAME = best.cframe
+            env.__UE_RAGEBOT_STABLE_TARGET_POSITION = best.position
+            env.__UE_RAGEBOT_STABLE_TARGET_VELOCITY = best.velocity
+        else
+            env.__UE_RAGEBOT_STABLE_TARGET = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_PART = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_CFRAME = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_POSITION = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_VELOCITY = nil
+        end
+    end
+
+    connection = runService.Heartbeat:Connect(function()
+        pcall(update)
+    end)
+    env.__UE_RAGEBOT_STABILITY_TEARDOWN = function()
+        if connection then connection:Disconnect(); connection = nil end
+        env.__UE_RAGEBOT_STABLE_TARGET = nil
+        env.__UE_RAGEBOT_STABLE_TARGET_PART = nil
+        env.__UE_RAGEBOT_STABLE_TARGET_CFRAME = nil
+        env.__UE_RAGEBOT_STABLE_TARGET_POSITION = nil
+        env.__UE_RAGEBOT_STABLE_TARGET_VELOCITY = nil
+        env.__UE_RAGEBOT_STABILITY_TEARDOWN = nil
+    end
+    local library = rawget(env, 'Library')
+    if type(library) == 'table' and typeof(library.ScreenGui) == 'Instance' then
+        library.ScreenGui.Destroying:Connect(function()
+            pcall(env.__UE_RAGEBOT_STABILITY_TEARDOWN)
+        end)
+    end
 end
 
 return result
