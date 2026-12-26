@@ -499263,6 +499263,8 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         local fpConnStep
                         local fpCameraBound = false
                         local fpCameraName = 'DevKageFakePositionCamera'
+                        local fpRoot
+                        local fpLastWrittenCF
 
                         local function fpNumber(opt, fallback)
                             local v = opt and tonumber(opt.Value)
@@ -499358,7 +499360,26 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             local char = localPlayer and localPlayer.Character
                             local hrp = char and char:FindFirstChild('HumanoidRootPart')
                             local hum = char and char:FindFirstChildOfClass('Humanoid')
-                            if not hrp or not hum then return end
+                            if not hrp or not hum or hum.Health <= 0 then
+                                fpRoot, fpLastWrittenCF, fpVirtualCF = nil, nil, nil
+                                fpRestoreMeshes()
+                                fpStopAnim()
+                                return
+                            end
+
+                            -- Match spawns may replace the character or teleport the existing root.
+                            local changedRoot = fpRoot ~= hrp
+                            local relocated = fpLastWrittenCF
+                                and (hrp.Position - fpLastWrittenCF.Position).Magnitude > 12
+                            if changedRoot or relocated then
+                                fpRestoreMeshes()
+                                fpStopAnim()
+                                fpRoot = hrp
+                                fpVirtualCF = hrp.CFrame
+                                fpLastWrittenCF = nil
+                                if fpAnim.Value == true then fpPlayAnim() end
+                            end
+                            dt = math.clamp(tonumber(dt) or 0, 0, 0.1)
 
                             if fpHideMeshes.Value == true then
                                 if not fpOriginalParts then fpCaptureMeshes(char) end
@@ -499415,6 +499436,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             end
 
                             hrp.CFrame = CFrame.new(underPos) * surfaceRot * pitchCF
+                            fpLastWrittenCF = hrp.CFrame
                             fpUpdateGhost()
                         end
 
@@ -499425,6 +499447,8 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             local char = localPlayer and localPlayer.Character
                             local hrp = char and char:FindFirstChild('HumanoidRootPart')
                             if fpActive then
+                                fpRoot = hrp
+                                fpLastWrittenCF = nil
                                 if hrp then fpVirtualCF = hrp.CFrame end
                                 if fpAnim.Value == true then fpPlayAnim() end
                                 fpCameraBind(true)
@@ -499439,7 +499463,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 fpCameraBind(false)
                                 fpRestoreMeshes()
                                 fpStopAnim()
-                                if hrp and fpVirtualCF then
+                                if hrp and hrp == fpRoot and fpVirtualCF then
                                     pcall(function()
                                         if fpZeroVel.Value == true then
                                             hrp.AssemblyLinearVelocity = Vector3.zero
@@ -499449,6 +499473,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     end)
                                 end
                                 fpVirtualCF = nil
+                                fpRoot, fpLastWrittenCF = nil, nil
                                 fpUpdateGhost()
                             end
                         end
@@ -501568,7 +501593,7 @@ task.spawn(function()
     local function ownThumbnail(image)
         local id = tostring(player.UserId)
         local lower = string.lower(image)
-        return lower:find('thumbnail', 1, true) ~= nil
+        return (lower:find('thumbnail', 1, true) ~= nil or lower:find('rbxthumb://', 1, true) ~= nil)
             and (lower:match('[?&]id=(%d+)') == id
                 or lower:match('[?&]userid=(%d+)') == id)
     end
@@ -501578,7 +501603,7 @@ task.spawn(function()
         if not ok then return end
         local entry = images[object]
         if entry and current ~= entry.last then entry.original = current end
-        if not entry and ownThumbnail(current) then
+        if not entry then
             entry = {original=current}
             images[object] = entry
             connections[#connections + 1] = object:GetPropertyChangedSignal('Image'):Connect(function()
@@ -501638,7 +501663,323 @@ task.spawn(function()
     end
     local nativeToggles = rawget(sharedEnv, 'Toggles') or rawget(env, 'Toggles') or {}
     local nativeOptions = rawget(sharedEnv, 'Options') or rawget(env, 'Options') or {}
+    -- The VM retains the original config controls. Mirror their values and callbacks.
+    local function bindName(registry, nativeId, visibleId)
+        local native, visible = registry[nativeId], registry[visibleId]
+        if not native or not visible then
+            warn('[Spoofer] Missing name control: ' .. nativeId)
+            return
+        end
+        local syncing = false
+        local function copy(source, destination)
+            if syncing or source.Value == destination.Value then return end
+            syncing = true
+            local ok, err = pcall(destination.SetValue, destination, source.Value)
+            syncing = false
+            if not ok then warn('[Spoofer] Name synchronization failed:', err) end
+        end
+        copy(native, visible)
+        native:OnChanged(function() if alive then copy(native, visible) end end)
+        visible:OnChanged(function() if alive then copy(visible, native) end end)
+    end
+    bindName(nativeToggles, 'name_spoofer', 'mue_local_name_enabled')
+    bindName(nativeOptions, 'name_spoofer_name', 'mue_local_name')
+    bindName(nativeToggles, 'name_spoof_others', 'mue_other_name_enabled')
+    bindName(nativeOptions, 'name_spoof_others_name', 'mue_other_name')
+
+    local extra = {ping = false, pingValue = '20', region = false, regionValue = 'Singapore',
+        verified = false, status = false, statusValue = 'Prime'}
+    local detailLabels = setmetatable({}, {__mode = 'k'})
+    local detailBusy = false
+    local function updateDetail(label, kind)
+        if detailBusy or not alive or not label.Parent then return end
+        local entry = detailLabels[label]
+        if not entry then
+            entry = {original = label.Text, kind = kind}
+            detailLabels[label] = entry
+            connections[#connections + 1] = label:GetPropertyChangedSignal('Text'):Connect(function()
+                updateDetail(label, kind)
+            end)
+        elseif label.Text ~= entry.last then
+            entry.original = label.Text
+        end
+        local wanted = entry.original
+        if kind == 'region' and extra.region then wanted = extra.regionValue end
+        if kind == 'ping' and extra.ping then
+            wanted = wanted:gsub('%d+%s*ms', function() return extra.pingValue .. 'ms' end)
+        end
+        entry.last = wanted
+        if label.Text ~= wanted then
+            detailBusy = true
+            label.Text = wanted
+            detailBusy = false
+        end
+    end
+    local function resolveDetails()
+        local node = player:FindFirstChild('PlayerGui')
+        for _, name in ipairs({'InsetGui','MainFrame','Container','RightButtons','Details','Container'}) do
+            node = node and node:FindFirstChild(name)
+        end
+        if not node then return end
+        for row, kind in pairs({Connection = 'ping', ServerRegion = 'region'}) do
+            local container = node:FindFirstChild(row)
+            local title = container and container:FindFirstChild('Title')
+            if title and title:IsA('TextLabel') then updateDetail(title, kind) end
+        end
+    end
+    local function refreshIdentityUi()
+        local scripts = player:FindFirstChild('PlayerScripts')
+        local controllers = scripts and scripts:FindFirstChild('Controllers')
+        local module = controllers and controllers:FindFirstChild('FighterController')
+        if module then
+            local ok, controller = pcall(require, module)
+            if ok and type(controller) == 'table' then
+                for _, fighter in pairs(controller._player_to_fighter or {}) do
+                    local tag = fighter.Entity and fighter.Entity.CustomNametag
+                    if tag and type(tag._Refresh) == 'function' then pcall(tag._Refresh, tag) end
+                end
+            end
+        end
+        local modules = scripts and scripts:FindFirstChild('Modules')
+        local ui = modules and modules:FindFirstChild('UserInterface')
+        local listModule = ui and ui:FindFirstChild('PlayerList')
+        if listModule then
+            local ok, list = pcall(require, listModule)
+            if ok and type(list) == 'table' then
+                for _, slot in pairs(list.Elements and list.Elements.PlayerListSlots or {}) do
+                    if type(slot._UpdateLeaderstat) == 'function' then pcall(slot._UpdateLeaderstat, slot) end
+                end
+            end
+        end
+    end
+    local statusOriginal, statusApplied, statusWriting
+    local function updateStatus()
+        if statusWriting then return end
+        statusWriting = true
+        if extra.status then
+            if not statusApplied then statusOriginal = player:GetAttribute('PlayerStatus') end
+            statusApplied = true
+            player:SetAttribute('PlayerStatus', extra.statusValue)
+        elseif statusApplied then
+            player:SetAttribute('PlayerStatus', statusOriginal)
+            statusApplied = false
+        end
+        statusWriting = false
+        task.defer(refreshIdentityUi)
+    end
+    connections[#connections + 1] = player:GetAttributeChangedSignal('PlayerStatus'):Connect(function()
+        if not statusWriting and extra.status then
+            statusOriginal = player:GetAttribute('PlayerStatus')
+            updateStatus()
+        end
+    end)
+    local badgeObjects = setmetatable({}, {__mode = 'k'})
+    local badgeRoots = setmetatable({}, {__mode = 'k'})
+    local badgeStatus, lastBadgeStatus
+    local function watchBadge(object)
+        if not object:IsA('GuiObject') then return end
+        local name = object.Name:lower():gsub('[^%w]', '')
+        if name == 'verified' or name == 'verifiedbadge' or name == 'verifiedicon' then
+            badgeObjects[object] = badgeObjects[object] or {}
+        end
+    end
+    local function ownsBadge(object)
+        local row = object:FindFirstAncestor('PlayerListSlot')
+        if not row then return false end
+        local owner = row:GetAttribute('UserId')
+        if owner ~= nil then return tostring(owner) == tostring(player.UserId) end
+        local frame = row:FindFirstChild('Player')
+        if not frame then return false end
+        for _, label in ipairs(frame:GetDescendants()) do
+            if label:IsA('TextLabel') then
+                local entry = cache[label]
+                local text = entry and entry.original or label.Text
+                text = text:gsub('<[^>]*>', '')
+                if text == player.Name or text == '@' .. player.Name then return true end
+            end
+        end
+        return false
+    end
+    local function updateBadge()
+        local gui = player:FindFirstChildOfClass('PlayerGui')
+        if gui and not badgeRoots[gui] then
+            badgeRoots[gui] = true
+            for _, object in ipairs(gui:GetDescendants()) do watchBadge(object) end
+            connections[#connections + 1] = gui.DescendantAdded:Connect(watchBadge)
+        end
+        local matched = 0
+        for object, entry in pairs(badgeObjects) do
+            if not object.Parent then
+                badgeObjects[object] = nil
+            elseif extra.verified and ownsBadge(object) then
+                if not entry.applied then entry.original = object.Visible end
+                entry.applied = true
+                if not object.Visible then object.Visible = true end
+                matched = matched + 1
+            elseif entry.applied then
+                object.Visible = entry.original
+                entry.applied = false
+            end
+        end
+        local message = 'badge: off'
+        if extra.verified then
+            message = matched > 0 and 'badge: local icon shown' or 'badge: local icon unavailable'
+        end
+        if badgeStatus and lastBadgeStatus ~= message then
+            lastBadgeStatus = message
+            badgeStatus:SetText(message)
+        end
+    end
+    info:AddToggle('spoof_nametag', {Text='nametag spoof', Default=false, Callback=function(v) extra.status=v updateStatus() end})
+    info:AddDropdown('spoof_nametag_status', {Text='name status', Values={'Prime','Contraband'}, Default=1, Callback=function(v) extra.statusValue=v if extra.status then updateStatus() end end})
+    info:AddToggle('spoof_verified_badge', {Text='verified badge', Default=false, Callback=function(v) extra.verified=v updateBadge() end})
+    badgeStatus = info:AddLabel('badge: off', true)
+    info:AddToggle('spoof_ping', {Text='ping spoof', Default=false, Callback=function(v) extra.ping=v resolveDetails() end})
+    info:AddInput('spoof_ping_value', {Text='ping', Default='20', Numeric=true, Finished=false, Callback=function(v)
+        extra.pingValue=tostring(math.clamp(math.floor(tonumber(v) or 20),0,99999)) resolveDetails()
+    end})
+    info:AddToggle('spoof_region', {Text='region spoof', Default=false, Callback=function(v) extra.region=v resolveDetails() end})
+    info:AddInput('spoof_region_value', {Text='region', Default='Singapore', Finished=false, Callback=function(v)
+        extra.regionValue=tostring(v or '') resolveDetails()
+    end})
+    task.spawn(function()
+        while alive do
+            local ok, err = pcall(resolveDetails)
+            if not ok then warn('[Spoofer] Connection details update failed:', err) end
+            local badgeOk, badgeError = pcall(updateBadge)
+            if not badgeOk then warn('[Spoofer] Badge UI update failed:', badgeError) end
+            task.wait(1)
+        end
+    end)
+    if library.ScreenGui then
+        connections[#connections + 1] = library.ScreenGui.Destroying:Connect(function()
+            extra.region, extra.ping, extra.verified, extra.status = false, false, false, false
+            badgeStatus = nil
+            for object, entry in pairs(badgeObjects) do
+                if object.Parent and entry.applied then object.Visible = entry.original end
+            end
+            for label, entry in pairs(detailLabels) do
+                if label.Parent and label.Text == entry.last then label.Text = entry.original end
+            end
+            updateStatus()
+        end)
+    end
     local deviceToggle, deviceOption = nativeToggles.spoof_device_enabled, nativeOptions.spoof_device_type
+    local avatarGeneration, avatarSnapshot, avatarCharacter = 0, nil, nil
+    local avatarModels = {}
+    local function appearanceChild(child)
+        return child:IsA('Accessory') or child:IsA('Shirt') or child:IsA('Pants')
+            or child:IsA('ShirtGraphic') or child:IsA('BodyColors')
+    end
+    local function copyAppearance(source, character)
+        local replacements = {}
+        for _, child in ipairs(source:GetChildren()) do
+            if appearanceChild(child) then
+                local clone = child:Clone()
+                for _, joint in ipairs(clone:GetDescendants()) do
+                    if joint:IsA('Weld') then
+                        for _, property in ipairs({'Part0','Part1'}) do
+                            local part = joint[property]
+                            if part and not part:IsDescendantOf(clone) then
+                                joint[property] = character:FindFirstChild(part.Name)
+                            end
+                        end
+                    end
+                end
+                replacements[#replacements + 1] = clone
+            end
+        end
+        for _, child in ipairs(character:GetChildren()) do
+            if appearanceChild(child) then child:Destroy() end
+        end
+        for _, clone in ipairs(replacements) do clone.Parent = character end
+        local head, sourceHead = character:FindFirstChild('Head'), source:FindFirstChild('Head')
+        if head and sourceHead then
+            if head:IsA('MeshPart') and sourceHead:IsA('MeshPart') then
+                local size = head.Size
+                head:ApplyMesh(sourceHead)
+                head.Size = size
+            end
+            for _, child in ipairs(head:GetChildren()) do
+                if child:IsA('Decal') or child:IsA('SpecialMesh') then child:Destroy() end
+            end
+            for _, child in ipairs(sourceHead:GetChildren()) do
+                if child:IsA('Decal') or child:IsA('SpecialMesh') then child:Clone().Parent = head end
+            end
+        end
+    end
+    local function queueAvatar()
+        avatarGeneration = avatarGeneration + 1
+        local generation = avatarGeneration
+        task.delay(0.3, function()
+            if generation ~= avatarGeneration or not alive then return end
+            local character = player.Character
+            local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+            if not humanoid then return end
+            if avatarCharacter ~= character then
+                if avatarSnapshot then avatarSnapshot:Destroy() end
+                avatarSnapshot, avatarCharacter = nil, character
+            end
+            if not avatarEnabled or avatarId == '' then
+                if avatarSnapshot then
+                    local ok, err = pcall(copyAppearance, avatarSnapshot, character)
+                    if not ok then warn('[Spoofer] Avatar restore failed:', err) end
+                end
+                return
+            end
+            local id = tonumber(avatarId)
+            if not id or id < 1 then return end
+            local key = avatarId .. ':' .. tostring(humanoid.RigType)
+            local model = avatarModels[key]
+            if not model then
+                local ok, result = pcall(function()
+                    local description = players:GetHumanoidDescriptionFromUserIdAsync(id)
+                    local success, built = pcall(players.CreateHumanoidModelFromDescriptionAsync, players, description, humanoid.RigType)
+                    description:Destroy()
+                    if not success then error(built) end
+                    return built
+                end)
+                if not ok then warn('[Spoofer] Avatar fetch failed:', result) return end
+                model = result
+                if generation ~= avatarGeneration or not alive then model:Destroy() return end
+                for oldKey, oldModel in pairs(avatarModels) do oldModel:Destroy() avatarModels[oldKey]=nil end
+                avatarModels[key] = model
+            end
+            if generation ~= avatarGeneration or character ~= player.Character then return end
+            if not avatarSnapshot then
+                local archivable = character.Archivable
+                character.Archivable = true
+                local ok, snapshot = pcall(character.Clone, character)
+                character.Archivable = archivable
+                if not ok or not snapshot then warn('[Spoofer] Avatar snapshot failed') return end
+                avatarSnapshot = snapshot
+            end
+            local ok, err = pcall(copyAppearance, model, character)
+            if not ok then
+                pcall(copyAppearance, avatarSnapshot, character)
+                warn('[Spoofer] Avatar copy failed:', err)
+            end
+        end)
+    end
+    nativeToggles.mue_avatar_enabled:OnChanged(queueAvatar)
+    nativeOptions.mue_avatar_id:OnChanged(queueAvatar)
+    connections[#connections + 1] = player.CharacterAppearanceLoaded:Connect(queueAvatar)
+    connections[#connections + 1] = player.CharacterAdded:Connect(function(character)
+        task.spawn(function()
+            character:WaitForChild('Humanoid', 10)
+            if alive and character == player.Character then queueAvatar() end
+        end)
+    end)
+    if library.ScreenGui then
+        connections[#connections + 1] = library.ScreenGui.Destroying:Connect(function()
+            avatarGeneration = avatarGeneration + 1
+            if avatarSnapshot then
+                if avatarCharacter == player.Character then pcall(copyAppearance, avatarSnapshot, avatarCharacter) end
+                avatarSnapshot:Destroy()
+            end
+            for _, model in pairs(avatarModels) do model:Destroy() end
+        end)
+    end
     if deviceToggle and deviceOption and type(deviceToggle.SetValue) == 'function'
         and type(deviceOption.SetValue) == 'function' then
         local syncingDevice = false
