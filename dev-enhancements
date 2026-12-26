@@ -278,6 +278,53 @@ local function __step(id)
 end
 
 local Native = {}
+-- Session-only discounted bandit. Scores measure observed damage while exposed,
+-- not whether an opponent was deceived. Never rewrites code or saves player data.
+local function newBaitOptimizer()
+    local profiles = {
+        { spread = 1, speed = 1 },
+        { spread = 0.8, speed = 0.9 },
+        { spread = 1.2, speed = 1.1 },
+    }
+    local scores, counts = {0, 0, 0}, {0, 0, 0}
+    local index, elapsed, damage, health, lastAt, actor, target = 1, 0, 0
+    local function resetWindow()
+        elapsed, damage, health, lastAt = 0, 0, nil, nil
+    end
+    return function(now, character, enemy, currentHealth, maxHealth, exposed)
+        if character ~= actor then
+            actor, target, index = character, nil, 1
+            scores, counts = {0, 0, 0}, {0, 0, 0}
+            resetWindow()
+        end
+        if target ~= enemy then target = enemy resetWindow() end
+        if not exposed or not enemy or currentHealth <= 0 then
+            resetWindow()
+            return profiles[1]
+        end
+        local dt = lastAt and now - lastAt or 0
+        if dt < 0 or dt > 0.25 then resetWindow() dt = 0 end
+        if health then damage = damage + math.max(0, health - currentHealth) end
+        health, lastAt = currentHealth, now
+        elapsed = elapsed + dt
+        if elapsed >= 3 then
+            local reward = 1 - math.min(1, damage / math.max(1, maxHealth))
+            for i = 1, #profiles do counts[i] = counts[i] * 0.96 end
+            scores[index] = scores[index] * 0.7 + reward * 0.3
+            counts[index] = counts[index] + 1
+            local total = counts[1] + counts[2] + counts[3]
+            local best, bestScore = index, -math.huge
+            for i = 1, #profiles do
+                local estimate = scores[i] + 0.25 * math.sqrt(math.log(total + 1) / (counts[i] + 0.1))
+                if estimate > bestScore then best, bestScore = i, estimate end
+            end
+            index = best
+            resetWindow()
+            health, lastAt = currentHealth, now
+        end
+        return profiles[index]
+    end
+end
 local function registerMovementIndicators(box, title)
     if type(title) ~= 'string' or title:lower() ~= 'indicators' then return box end
     if control.indicator_god_mode then return box end
@@ -494111,6 +494158,7 @@ local function startGodModeController()
     local bridgePublishing = false
     local activeBridge = nil
     local heartbeat, renderName = nil, 'YureiGodNativeRender'
+    local preSimulation
     local bridgeOwner = 'yurei-native:sticky-god'
     local rng = Random.new()
     -- Snapshot conflicting toggles before God Mode starts.
@@ -494168,6 +494216,7 @@ local function startGodModeController()
         end
         bridgePublishing = false
         activeBridge = nil
+        env.__YUREI_GOD_NATIVE_BRIDGE = false
     end
     local function restore()
         local saved = pendingRestore
@@ -494199,6 +494248,7 @@ local function startGodModeController()
     local function stop()
         active = false
         if heartbeat then heartbeat:Disconnect(); heartbeat = nil end
+        if preSimulation then preSimulation:Disconnect(); preSimulation = nil end
         clearBridge()
         restore()
         pcall(function() rs:UnbindFromRenderStep(renderName) end)
@@ -494209,6 +494259,7 @@ local function startGodModeController()
         env.__YUREI_GOD_NATIVE_BRIDGE = false
     end
     env.__YUREI_GOD_SET = function(value)
+        if value == true and active then return end
         stop()
         if value ~= true then
             restoreConflicts()
@@ -494224,6 +494275,8 @@ local function startGodModeController()
         -- The fallback temporarily writes the sticky cell after physics. Restore
         -- the complete local state immediately before the normal camera pass.
         rs:BindToRenderStep(renderName, Enum.RenderPriority.Camera.Value - 2, restore)
+        -- Restore before physics even when the render callback is skipped.
+        preSimulation = rs.PreSimulation:Connect(restore)
         heartbeat = rs.Heartbeat:Connect(function()
             if not active then return end
             -- RenderStep can be skipped while unfocused. Never let an old remote
@@ -494249,6 +494302,7 @@ local function startGodModeController()
             -- Preferred path: the background owner publishes the same immutable
             -- cell continuously and the real root is never moved.
             local bridge = resolveBridge()
+            if activeBridge and activeBridge ~= bridge then clearBridge() end
             if bridge then
                 local ok, result = pcall(
                     bridge.set_background, bridgeOwner, stickyVoidCFrame, 1000
@@ -494356,46 +494410,68 @@ local function __yokai_install_native_firerate()
             end
         end
         if not builder or not groupbox then return nil end
+        local fireHolder = slider.HolderFrame
+        local parent = fireHolder and fireHolder.Parent
+        local existing, rows = {}, {}
+        local layout = parent and parent:FindFirstChildWhichIsA('UIListLayout')
+        if layout then
+            for index, child in ipairs(parent:GetChildren()) do
+                existing[child] = index
+                if child:IsA('GuiObject') then rows[#rows + 1] = child end
+            end
+            table.sort(rows, function(a, b)
+                if layout.SortOrder == Enum.SortOrder.Name then
+                    if a.Name ~= b.Name then return a.Name < b.Name end
+                elseif a.LayoutOrder ~= b.LayoutOrder then
+                    return a.LayoutOrder < b.LayoutOrder
+                end
+                return existing[a] < existing[b]
+            end)
+        end
         local success, created = pcall(builder.AddSlider, groupbox, 'exploits_melee_range', info)
         if not success or type(created) ~= 'table' then return nil end
 
-        -- Preserve the visible order, then insert the new row directly after Fire Rate.
-        local fireHolder, meleeHolder = slider.HolderFrame, created.HolderFrame
-        if typeof(fireHolder) == 'Instance' and typeof(meleeHolder) == 'Instance'
-            and fireHolder.Parent == meleeHolder.Parent and fireHolder.Parent
-        then
-            local parent = fireHolder.Parent
-            local rows = {}
+        -- Move the native caption, spacing and bar together, preserving their sizes.
+        local bar = created.HolderFrame
+        if layout and bar and bar.Parent == parent and existing[fireHolder] then
+            local added, caption = {}, nil
             for _, child in ipairs(parent:GetChildren()) do
-                if child:IsA('GuiObject') and child ~= meleeHolder then rows[#rows + 1] = child end
-            end
-            table.sort(rows, function(a, b)
-                if a.AbsolutePosition.Y ~= b.AbsolutePosition.Y then
-                    return a.AbsolutePosition.Y < b.AbsolutePosition.Y
+                if child:IsA('GuiObject') and not existing[child] then
+                    local label = child:IsA('TextLabel') and child or child:FindFirstChildWhichIsA('TextLabel', true)
+                    if child ~= bar and label and label.Text:lower() == info.Text then
+                        caption = child
+                    else
+                        added[#added + 1] = child
+                    end
                 end
-                return a.AbsolutePosition.X < b.AbsolutePosition.X
-            end)
-            local fireOrder = 0
-            for index, row in ipairs(rows) do
-                row.LayoutOrder = index * 2
-                if row == fireHolder then fireOrder = row.LayoutOrder end
             end
-            meleeHolder.LayoutOrder = fireOrder + 1
-            local layout = parent:FindFirstChildWhichIsA('UIListLayout')
-            if layout then layout.SortOrder = Enum.SortOrder.LayoutOrder end
+            local order = 0
+            local function place(row)
+                order = order + 1
+                row.LayoutOrder = order
+            end
+            for _, row in ipairs(rows) do
+                place(row)
+                if row == fireHolder then
+                    local gap = groupbox:AddBlank(3)
+                    if gap then place(gap) end
+                    if caption then place(caption) end
+                    for _, child in ipairs(added) do place(child) end
+                end
+            end
+            layout.SortOrder = Enum.SortOrder.LayoutOrder
             groupbox:Resize()
         end
         return created
     end
     if type(meleeSlider) ~= 'table' then
         meleeSlider = addFullWidthMeleeSlider({
-            Text = 'Melee Range',
+            Text = 'melee range',
             Default = 1,
             Min = 1,
             Max = 20,
             Rounding = 0,
-            Compact = true,
-            Suffix = '/20',
+            Compact = false,
             Tooltip = 'Extends melee reach and local melee hitboxes.',
         })
     end
@@ -495355,6 +495431,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         end
 
                         local baitRoot, baitAnchorCFrame
+                        local optimizeBait = newBaitOptimizer()
                         local baitDecoyPos
                         local baitDecoyVelocity = Vector3.zero
                         local baitDecoyLastAt = 0
@@ -496316,9 +496393,16 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             -- Its Y is still clamped to the safe band where the decoy is published.
                             do
                                 local rbOk, rbPart = pcall(function()
-                                    local desync = type(context) == 'table' and context.desync
-                                    local getter = desync and desync.get_client
-                                    return type(getter) == 'function' and getter() or nil
+                                    local liveToggles = liveRegistry('Toggles') or {}
+                                    if not liveToggles.ragebot_enabled or not liveToggles.ragebot_enabled.Value then return nil end
+                                    local target = rawget(genv, '__UE_RAGEBOT_STABLE_TARGET')
+                                    local part = rawget(genv, '__UE_RAGEBOT_STABLE_TARGET_PART')
+                                    if not target or target == localPlayer or target.Parent ~= players
+                                        or not target.Character or typeof(part) ~= 'Instance'
+                                        or not part:IsDescendantOf(target.Character) then return nil end
+                                    if not target.Neutral and not localPlayer.Neutral
+                                        and target.Team == localPlayer.Team then return nil end
+                                    return part
                                 end)
                                 if rbOk and typeof(rbPart) == 'Instance' and rbPart:IsA('BasePart') then
                                     local rChar = rbPart.Parent
@@ -496721,6 +496805,9 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
 
                         local function step(godMode, underground, baiting, deltaTime)
                             local hum, root = getParts()
+                            if not hum or not baiting or godMode then
+                                optimizeBait(os.clock(), nil, nil, 0, 1, false)
+                            end
                             if not hum then
                                 movementBridgePublishing = false
                                 godFloorCache = nil
@@ -496827,6 +496914,17 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     end
                                 end
                                 local baitOffset = updateBaitMeleeEvasion(position, root.AssemblyLinearVelocity)
+                                local targetPlayer = control.baitIndicatorPlayer
+                                local targetCharacter = targetPlayer and targetPlayer.Character
+                                local targetHumanoid = targetCharacter and targetCharacter:FindFirstChildOfClass('Humanoid')
+                                local targetRoot = targetCharacter and targetCharacter:FindFirstChild('HumanoidRootPart')
+                                local engaged = targetHumanoid and targetHumanoid.Health > 0 and targetRoot
+                                    and (targetRoot.Position - position).Magnitude <= 100
+                                    and movementBridgePublishing and baitThreatUrgency > 0.35
+                                local profile = optimizeBait(os.clock(), character, targetCharacter,
+                                    hum.Health, hum.MaxHealth, engaged)
+                                baitOffset = Vector3.new(baitOffset.X * profile.spread,
+                                    baitOffset.Y, baitOffset.Z * profile.spread)
                                 -- Lure: place the decoy a configurable distance in front of the body,
                                 -- raised or lowered by the height slider.
                                 local lureDistance = getGodModeOption('ragebot_bait_distance', 12, 0, 80)
@@ -496859,6 +496957,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                         configuredSpeed,
                                         72 + math.clamp(baitThreatUrgency, 0, 1) * 168
                                     )
+                                    speed = math.clamp(speed * profile.speed, 1, 300)
                                     local stepLimit = dt * speed
                                     if not baitDecoyPos or (baitDecoyPos - baitPosition).Magnitude > 250 then
                                         baitDecoyPos = baitPosition
@@ -496905,7 +497004,17 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     movementBridgePublishing = false
                                     return false
                                 end
-                                baitY = math.clamp(baitY, baitFloor - 3, baitFloor + 40)
+                                local minimumY = isFiniteNumber(killHeight)
+                                    and math.max(baitFloor - 3, killHeight + 96) or baitFloor - 3
+                                local maximumY = baitFloor + 40
+                                if minimumY > maximumY then
+                                    clearBackgroundServer('baiting')
+                                    baitDecoyPos = nil
+                                    baitDecoyVelocity = Vector3.zero
+                                    movementBridgePublishing = false
+                                    return false
+                                end
+                                baitY = math.clamp(baitY, minimumY, maximumY)
                                 local decoyRotation = baitAnchorCFrame.Rotation
                                 local planarDecoyVelocity = Vector3.new(
                                     baitDecoyVelocity.X, 0, baitDecoyVelocity.Z
@@ -501244,6 +501353,355 @@ task.defer(function()
     end
 end)
 
+
+-- Local presentation spoofing controls.
+task.spawn(function()
+    local env = (type(getgenv) == 'function' and getgenv()) or _G
+    local players = game:GetService('Players')
+    local player = players.LocalPlayer
+    local library, misc
+    for _ = 1, 120 do
+        library = rawget(sharedEnv, 'Library') or rawget(env, 'Library')
+        local tabs = rawget(sharedEnv, '__MUE_TABS') or rawget(env, '__MUE_TABS')
+        misc = type(tabs) == 'table' and (tabs.misc or tabs.Misc)
+        if library and misc then break end
+        task.wait(0.25)
+    end
+    if not misc or type(misc.AddRightTabbox) ~= 'function' then
+        warn('[Spoofer] Misc tab is unavailable')
+        return
+    end
+    local tabbox = misc:AddRightTabbox()
+    local names = tabbox:AddTab('name spoofer')
+    local info = tabbox:AddTab('info spoofer')
+    pcall(function()
+        local sides = misc:GetSides()
+        local frame = names.Container
+        while frame and frame.Parent and frame.Parent ~= sides.Right do frame = frame.Parent end
+        if frame and frame.Parent == sides.Right then
+            local order = 0
+            for _, sibling in ipairs(sides.Right:GetChildren()) do
+                if sibling:IsA('GuiObject') and sibling ~= frame then
+                    order = math.min(order, sibling.LayoutOrder)
+                end
+            end
+            local layout = sides.Right:FindFirstChildOfClass('UIListLayout')
+            if layout then layout.SortOrder = Enum.SortOrder.LayoutOrder end
+            frame.LayoutOrder = order - 1
+        end
+    end)
+    local state = { localEnabled = false, localName = '', otherEnabled = false, otherName = '' }
+    local cache = setmetatable({}, {__mode = 'k'})
+    local connections, rootConnections = {}, {}
+    local alive, busy = true, false
+    local originals = {}
+
+    local function replacePlain(text, old, replacement)
+        if old == '' then return text end
+        local result, pos = {}, 1
+        while true do
+            local first, last = string.find(text, old, pos, true)
+            if not first then result[#result + 1] = string.sub(text, pos) break end
+            result[#result + 1] = string.sub(text, pos, first - 1)
+            result[#result + 1] = replacement
+            pos = last + 1
+        end
+        return table.concat(result)
+    end
+    local function changedText(original)
+        local replacements = {}
+        for _, p in ipairs(players:GetPlayers()) do
+            local replacement = p == player and state.localEnabled and state.localName
+                or p ~= player and state.otherEnabled and state.otherName
+            if type(replacement) == 'string' and replacement ~= '' then
+                replacements[#replacements + 1] = {p.Name, replacement}
+                if p.DisplayName ~= p.Name then replacements[#replacements + 1] = {p.DisplayName, replacement} end
+            end
+        end
+        table.sort(replacements, function(a,b) return #a[1] > #b[1] end)
+        -- Replace all names in a single pass so a replacement cannot be reprocessed.
+        local out, i = {}, 1
+        while i <= #original do
+            local found
+            for _, pair in ipairs(replacements) do
+                if string.sub(original, i, i + #pair[1] - 1) == pair[1] then
+                    out[#out + 1], i, found = pair[2], i + #pair[1], true
+                    break
+                end
+            end
+            if not found then out[#out + 1], i = string.sub(original, i, i), i + 1 end
+        end
+        return table.concat(out)
+    end
+    local function apply(object)
+        if not alive or not (object:IsA('TextLabel') or object:IsA('TextButton')) then return end
+        local ok, current = pcall(function() return object.Text end)
+        if not ok then return end
+        local entry = cache[object]
+        if not entry then
+            entry = {original = current}
+            cache[object] = entry
+            connections[#connections + 1] = object:GetPropertyChangedSignal('Text'):Connect(function()
+                if not busy then apply(object) end
+            end)
+        elseif current ~= entry.last then entry.original = current end
+        local text = changedText(entry.original)
+        entry.last = text
+        if text ~= current then
+            busy = true
+            pcall(function() object.Text = text end)
+            busy = false
+        end
+    end
+    local function refresh()
+        for object in pairs(cache) do if object.Parent then apply(object) end end
+    end
+    local function hook(root)
+        if not root or rootConnections[root] then return end
+        local ok, descendants = pcall(root.GetDescendants, root)
+        if ok then for _, object in ipairs(descendants) do apply(object) end end
+        local success, conn = pcall(function() return root.DescendantAdded:Connect(apply) end)
+        if success then rootConnections[root] = conn end
+    end
+    names:AddToggle('mue_local_name_enabled', {Text='local', Default=false, Callback=function(v) state.localEnabled=v refresh() end})
+    names:AddInput('mue_local_name', {Text='name', Placeholder='sensei...', Default='', Finished=false, Callback=function(v) state.localName=tostring(v) refresh() end})
+    names:AddToggle('mue_other_name_enabled', {Text='other', Default=false, Callback=function(v) state.otherEnabled=v refresh() end})
+    names:AddInput('mue_other_name', {Text='name', Placeholder='sensei...', Default='', Finished=false, Callback=function(v) state.otherName=tostring(v) refresh() end})
+    local avatarEnabled, avatarId = false, ''
+    local images = setmetatable({}, {__mode='k'})
+    local imageBusy = false
+    local function ownThumbnail(image)
+        local id = tostring(player.UserId)
+        local lower = string.lower(image)
+        return lower:find('thumbnail', 1, true) ~= nil
+            and (lower:match('[?&]id=(%d+)') == id
+                or lower:match('[?&]userid=(%d+)') == id)
+    end
+    local function applyAvatar(object)
+        if not alive or not (object:IsA('ImageLabel') or object:IsA('ImageButton')) then return end
+        local ok, current = pcall(function() return object.Image end)
+        if not ok then return end
+        local entry = images[object]
+        if entry and current ~= entry.last then entry.original = current end
+        if not entry and ownThumbnail(current) then
+            entry = {original=current}
+            images[object] = entry
+            connections[#connections + 1] = object:GetPropertyChangedSignal('Image'):Connect(function()
+                if not imageBusy then applyAvatar(object) end
+            end)
+        end
+        if not entry then return end
+        local result = entry.original
+        if avatarEnabled and avatarId ~= '' and ownThumbnail(entry.original) then
+            result = 'rbxthumb://type=AvatarHeadShot&id=' .. avatarId .. '&w=150&h=150'
+        end
+        entry.last = result
+        if current ~= result then
+            imageBusy = true
+            pcall(function() object.Image = result end)
+            imageBusy = false
+        end
+    end
+    local function refreshAvatar()
+        for object in pairs(images) do if object.Parent then applyAvatar(object) end end
+    end
+    names:AddToggle('mue_avatar_enabled', {Text='avatar changer', Default=false, Callback=function(v)
+        avatarEnabled=v refreshAvatar()
+    end})
+    names:AddInput('mue_avatar_id', {Text='avatar', Default='', Numeric=true, Finished=false, Callback=function(v)
+        avatarId=tostring(v):match('^%d+$') or ''
+        refreshAvatar()
+    end})
+    local function attributeControl(id, label, attribute)
+        local enabled, val = false, 0
+        local writing = false
+        local function update()
+            if writing then return end
+            writing = true
+            if enabled then
+                if not originals[attribute] then originals[attribute] = { value = player:GetAttribute(attribute) } end
+                if player:GetAttribute(attribute) ~= val then player:SetAttribute(attribute, val) end
+            elseif originals[attribute] then
+                if player:GetAttribute(attribute) == val then
+                    player:SetAttribute(attribute, originals[attribute].value)
+                end
+                originals[attribute] = nil
+            end
+            writing = false
+        end
+        connections[#connections + 1] = player:GetAttributeChangedSignal(attribute):Connect(function()
+            if enabled and not writing then
+                if originals[attribute] then originals[attribute].value = player:GetAttribute(attribute) end
+                update()
+            end
+        end)
+        info:AddToggle('mue_'..id..'_enabled', {Text=label..' spoofer', Default=false, Callback=function(v) enabled=v update() end})
+        info:AddInput('mue_'..id, {Text=label, Default='0', Numeric=true, Finished=false, Callback=function(v)
+            val = math.clamp(math.floor(tonumber(v) or 0), 0, 1000000000)
+            if enabled then update() end
+        end})
+    end
+    local nativeToggles = rawget(sharedEnv, 'Toggles') or rawget(env, 'Toggles') or {}
+    local nativeOptions = rawget(sharedEnv, 'Options') or rawget(env, 'Options') or {}
+    local deviceToggle, deviceOption = nativeToggles.spoof_device_enabled, nativeOptions.spoof_device_type
+    if deviceToggle and deviceOption and type(deviceToggle.SetValue) == 'function'
+        and type(deviceOption.SetValue) == 'function' then
+        local syncingDevice = false
+        local deviceControl = info:AddToggle('mue_device_enabled', {Text='spoof device', Default=deviceToggle.Value == true, Callback=function(v)
+            if not syncingDevice and deviceToggle.Value ~= v then deviceToggle:SetValue(v) end
+        end})
+        local deviceValues = type(deviceOption.Values) == 'table' and deviceOption.Values or {'mobile', 'controller'}
+        local deviceChoice = info:AddDropdown('mue_device_type', {Text='device', Values=deviceValues,
+            Default=1, Multi=false, Callback=function(v)
+                if not syncingDevice and deviceOption.Value ~= v then deviceOption:SetValue(v) end
+            end})
+        syncingDevice = true
+        if deviceOption.Value and deviceChoice and type(deviceChoice.SetValue) == 'function' then
+            deviceChoice:SetValue(deviceOption.Value)
+        end
+        syncingDevice = false
+        if type(deviceToggle.OnChanged) == 'function' then deviceToggle:OnChanged(function(v)
+            if deviceControl and deviceControl.Value ~= v then
+                syncingDevice = true
+                deviceControl:SetValue(v)
+                syncingDevice = false
+            end
+        end) end
+        if type(deviceOption.OnChanged) == 'function' then deviceOption:OnChanged(function(v)
+            if deviceChoice and deviceChoice.Value ~= v then
+                syncingDevice = true
+                deviceChoice:SetValue(v)
+                syncingDevice = false
+            end
+        end) end
+    else
+        warn('[Spoofer] Native device control is unavailable')
+    end
+    attributeControl('level', 'level', 'Level')
+    attributeControl('streak', 'win streak', 'StatisticDuelsWinStreak')
+    attributeControl('elo', 'ranked elo', 'DisplayELO')
+    local rankEnabled, rankPlacement = false, 1
+    local rankObjects = setmetatable({}, {__mode='k'})
+    local rankIcons = setmetatable({}, {__mode='k'})
+    local rankBusy = false
+    local function applyRankIcon(object)
+        if rankBusy or not (object:IsA('ImageLabel') or object:IsA('ImageButton')) or object.Name ~= 'Icon' then return end
+        local slot = object:FindFirstAncestor('PlayerListSlot')
+        local container = object:FindFirstAncestor('RankContainer')
+        local frame = slot and slot:FindFirstChild('Player')
+        local isMine = false
+        if frame then
+            for _, label in ipairs(frame:GetDescendants()) do
+                if label:IsA('TextLabel') and (label.Text == player.Name or label.Text == player.DisplayName
+                    or label.Text == '@' .. player.Name
+                    or (state.localEnabled and state.localName ~= '' and label.Text == state.localName)) then
+                    isMine = true break
+                end
+            end
+        end
+        local entry = rankIcons[object]
+        if not rankEnabled or not isMine or not container then
+            if entry and object.Image == entry.last then
+                rankBusy = true object.Image = entry.original rankBusy = false
+            end
+            rankIcons[object] = nil
+            return
+        end
+        if not entry then entry = {original=object.Image} rankIcons[object] = entry
+        elseif object.Image ~= entry.last then entry.original = object.Image end
+        entry.last = 'rbxassetid://134520747948636'
+        if object.Image ~= entry.last then rankBusy = true object.Image = entry.last rankBusy = false end
+    end
+    local function applyRank(object)
+        if rankBusy or not object:IsA('TextLabel')
+            or (object.Name ~= 'LeftRank' and object.Name ~= 'RightRank')
+            or not object:FindFirstAncestor('ELOBar') then return end
+        local entry = rankObjects[object]
+        if not rankEnabled then
+            if entry and object.Text == entry.last then object.Text = entry.original end
+            rankObjects[object] = nil
+            return
+        end
+        if not entry then entry = { original = object.Text } rankObjects[object] = entry
+        elseif object.Text ~= entry.last then entry.original = object.Text end
+        entry.last = 'Arch Nemesis #' .. tostring(rankPlacement)
+        if object.Text ~= entry.last then
+            rankBusy = true
+            object.Text = entry.last
+            rankBusy = false
+        end
+    end
+    local function refreshRank()
+        local pg = player:FindFirstChildOfClass('PlayerGui')
+        if pg then for _, object in ipairs(pg:GetDescendants()) do
+            applyRank(object)
+            applyRankIcon(object)
+        end end
+        if not rankEnabled then
+            for object in pairs(rankObjects) do if object.Parent then applyRank(object) end end
+            for object in pairs(rankIcons) do if object.Parent then applyRankIcon(object) end end
+        end
+    end
+    info:AddToggle('mue_arch_nemesis', {Text='arch nemesis', Default=false, Callback=function(v)
+        rankEnabled=v refreshRank()
+    end})
+    info:AddInput('mue_arch_nemesis_placement', {Text='placement', Default='1', Numeric=true, Finished=false, Callback=function(v)
+        rankPlacement=math.clamp(math.floor(tonumber(v) or 1), 1, 200) refreshRank()
+    end})
+    local gui = player:FindFirstChildOfClass('PlayerGui')
+    hook(gui)
+    pcall(function() hook(game:GetService('CoreGui')) end)
+    local function hookAvatar(root)
+        if not root then return end
+        local ok, descendants = pcall(root.GetDescendants, root)
+        if ok then for _, object in ipairs(descendants) do applyAvatar(object) end end
+        local success, conn = pcall(function() return root.DescendantAdded:Connect(applyAvatar) end)
+        if success then connections[#connections + 1] = conn end
+    end
+    hookAvatar(gui)
+    pcall(function() hookAvatar(game:GetService('CoreGui')) end)
+    local function hookRank(root)
+        if not root then return end
+        connections[#connections + 1] = root.DescendantAdded:Connect(function(object)
+            if object:IsA('TextLabel') and (object.Name == 'LeftRank' or object.Name == 'RightRank') then
+                connections[#connections + 1] = object:GetPropertyChangedSignal('Text'):Connect(function() applyRank(object) end)
+                task.defer(applyRank, object)
+            end
+            if (object:IsA('ImageLabel') or object:IsA('ImageButton')) and object.Name == 'Icon' then
+                connections[#connections + 1] = object:GetPropertyChangedSignal('Image'):Connect(function() applyRankIcon(object) end)
+            end
+            if rankEnabled then task.defer(refreshRank) end
+        end)
+        for _, object in ipairs(root:GetDescendants()) do
+            if object:IsA('TextLabel') and (object.Name == 'LeftRank' or object.Name == 'RightRank') then
+                connections[#connections + 1] = object:GetPropertyChangedSignal('Text'):Connect(function() applyRank(object) end)
+            end
+            if (object:IsA('ImageLabel') or object:IsA('ImageButton')) and object.Name == 'Icon' then
+                connections[#connections + 1] = object:GetPropertyChangedSignal('Image'):Connect(function() applyRankIcon(object) end)
+            end
+        end
+    end
+    hookRank(gui)
+    connections[#connections + 1] = player.ChildAdded:Connect(function(child)
+        if child:IsA('PlayerGui') then hook(child) hookAvatar(child) hookRank(child) end
+    end)
+    connections[#connections + 1] = players.PlayerAdded:Connect(refresh)
+    connections[#connections + 1] = players.PlayerRemoving:Connect(function() task.defer(refresh) end)
+    if library and typeof(library.ScreenGui) == 'Instance' then
+        library.ScreenGui.Destroying:Connect(function()
+            state.localEnabled, state.otherEnabled = false, false
+            refresh()
+            avatarEnabled = false
+            refreshAvatar()
+            rankEnabled = false
+            refreshRank()
+            alive = false
+            for _, c in ipairs(connections) do c:Disconnect() end
+            for _, c in pairs(rootConnections) do c:Disconnect() end
+            for attribute, entry in pairs(originals) do pcall(player.SetAttribute, player, attribute, entry.value) end
+        end)
+    end
+end)
 
 -- ESP > Yourself: controls are inserted into the existing groupbox that owns Skeleton.
 -- No new ESP groupbox or separate section is created.
