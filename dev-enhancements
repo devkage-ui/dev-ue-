@@ -494502,6 +494502,9 @@ local function __yokai_install_native_firerate()
     local hitboxOriginals = setmetatable({}, { __mode = 'k' })
     local valueOriginals = setmetatable({}, { __mode = 'k' })
     local meleeConnections = {}
+    local meleeRefreshBusy = false
+    local nextMeleeRefresh = 0
+    local lastTargetHitboxMultiplier = 0
 
     local function isMeleeItem(data, itemName)
         if type(data) ~= 'table' then return false end
@@ -494685,6 +494688,8 @@ local function __yokai_install_native_firerate()
     end
 
     local function applyTargetHitboxes(multiplier)
+        if lastTargetHitboxMultiplier == multiplier then return end
+        lastTargetHitboxMultiplier = multiplier
         local players = game:GetService('Players')
         for _, player in ipairs(players:GetPlayers()) do
             if player ~= players.LocalPlayer and player.Character then
@@ -494790,7 +494795,15 @@ local function __yokai_install_native_firerate()
         applyMeleeRange(tonumber(meleeSlider and meleeSlider.Value) or 1)
     end)
     meleeConnections[#meleeConnections + 1] = game:GetService('RunService').Heartbeat:Connect(function()
-        if lastMeleeMultiplier > 1 then applyMeleeRange(lastMeleeMultiplier) end
+        if lastMeleeMultiplier <= 1 or meleeRefreshBusy then return end
+        local now = os.clock()
+        if now < nextMeleeRefresh then return end
+        nextMeleeRefresh = now + 0.2
+        meleeRefreshBusy = true
+        task.defer(function()
+            pcall(applyMeleeRange, lastMeleeMultiplier)
+            meleeRefreshBusy = false
+        end)
     end)
 
     local player = game:GetService('Players').LocalPlayer
