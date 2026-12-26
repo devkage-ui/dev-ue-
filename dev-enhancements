@@ -494500,6 +494500,7 @@ local function __yokai_install_native_firerate()
     local originals = {}
     local meleeOriginals = {}
     local hitboxOriginals = setmetatable({}, { __mode = 'k' })
+    local valueOriginals = setmetatable({}, { __mode = 'k' })
     local meleeConnections = {}
 
     local function isMeleeItem(data, itemName)
@@ -494546,7 +494547,7 @@ local function __yokai_install_native_firerate()
         meleeFieldLookup[string.lower(field)] = true
     end
     local function rememberMelee(data, itemName)
-        if not isMeleeItem(data, itemName) or meleeOriginals[data] then return false end
+        if type(data) ~= 'table' or meleeOriginals[data] then return false end
         local original, seen = {}, {}
         local function scan(container, depth, meleeContext)
             if type(container) ~= 'table' or seen[container] or depth > 5 then return end
@@ -494564,6 +494565,16 @@ local function __yokai_install_native_firerate()
             end
         end
         scan(data, 0, true)
+        -- Newer ItemLibrary revisions omit the old melee marker and only expose
+        -- an explicit range field. Accept those definitions instead of dropping them.
+        if not isMeleeItem(data, itemName) then
+            local explicitRange = false
+            for _, entry in ipairs(original) do
+                local key = string.lower(tostring(entry.field)):gsub('[^%w]', '')
+                if meleeFieldLookup[key] then explicitRange = true; break end
+            end
+            if not explicitRange then return false end
+        end
         if #original > 0 then
             meleeOriginals[data] = original
             return true
@@ -494641,6 +494652,9 @@ local function __yokai_install_native_firerate()
         for part, size in pairs(hitboxOriginals) do
             if part.Parent then part.Size = size end
         end
+        for object, value in pairs(valueOriginals) do
+            if object.Parent then object.Value = value end
+        end
         lastMeleeMultiplier = 1
     end
 
@@ -494670,6 +494684,65 @@ local function __yokai_install_native_firerate()
         end
     end
 
+    local function applyTargetHitboxes(multiplier)
+        local players = game:GetService('Players')
+        for _, player in ipairs(players:GetPlayers()) do
+            if player ~= players.LocalPlayer and player.Character then
+                for _, part in ipairs(player.Character:GetDescendants()) do
+                    if part:IsA('BasePart') then
+                        local name = string.lower(part.Name)
+                        if name:find('hitbox', 1, true) or name:find('head', 1, true)
+                            or name:find('torso', 1, true) or name:find('root', 1, true)
+                        then
+                            local base = hitboxOriginals[part]
+                            if not base then base = part.Size; hitboxOriginals[part] = base end
+                            local extension = math.max(0, multiplier - 1)
+                            part.Size = base + Vector3.new(extension, extension, extension)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local function applyEquippedMeleeData(multiplier)
+        local player = game:GetService('Players').LocalPlayer
+        local character = player and player.Character
+        if not character then return end
+        for _, object in ipairs(character:GetDescendants()) do
+            if object:IsA('NumberValue') or object:IsA('IntValue') then
+                local name = string.lower(object.Name)
+                if name:find('range', 1, true) or name:find('reach', 1, true)
+                    or name:find('distance', 1, true) or name:find('radius', 1, true)
+                then
+                    local original = valueOriginals[object]
+                    if original == nil then
+                        original = object.Value
+                        valueOriginals[object] = original
+                    end
+                    object.Value = original * multiplier
+                end
+            elseif object:IsA('BasePart') then
+                local tool = object:FindFirstAncestorWhichIsA('Tool')
+                if tool then
+                    local name = string.lower(object.Name .. ' ' .. tool.Name)
+                    if name:find('hitbox', 1, true) or name:find('blade', 1, true)
+                        or name:find('sword', 1, true) or name:find('knife', 1, true)
+                        or name:find('katana', 1, true)
+                    then
+                        local original = hitboxOriginals[object]
+                        if not original then
+                            original = object.Size
+                            hitboxOriginals[object] = original
+                        end
+                        local extension = math.max(0, multiplier - 1)
+                        object.Size = original + Vector3.new(extension * 2, extension * 2, extension * 2)
+                    end
+                end
+            end
+        end
+    end
+
     local function applyMeleeRange(value)
         local multiplier = math.clamp(math.floor((tonumber(value) or 1) + 0.5), 1, 20)
         local added = false
@@ -494690,6 +494763,8 @@ local function __yokai_install_native_firerate()
             lastMeleeMultiplier = multiplier
         end
         applyCharacterHitboxes(multiplier)
+        applyTargetHitboxes(multiplier)
+        applyEquippedMeleeData(multiplier)
     end
 
     -- Remove the original VM callback while retaining the exact native slider object,
@@ -494710,6 +494785,13 @@ local function __yokai_install_native_firerate()
     else
         warn('[Yokai Melee Range] Failed to add the native Weapons slider')
     end
+
+    task.defer(function()
+        applyMeleeRange(tonumber(meleeSlider and meleeSlider.Value) or 1)
+    end)
+    meleeConnections[#meleeConnections + 1] = game:GetService('RunService').Heartbeat:Connect(function()
+        if lastMeleeMultiplier > 1 then applyMeleeRange(lastMeleeMultiplier) end
+    end)
 
     local player = game:GetService('Players').LocalPlayer
     if player then
