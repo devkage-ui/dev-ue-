@@ -4197,6 +4197,10 @@ function Native.tabBox(captures)
                                     if type(setter) == 'function' then
                                         setter(value == true)
                                     end
+                                    local pilot = rawget(env, '__UECP_FEATURE_SET')
+                                    if type(pilot) == 'function' then
+                                        pcall(pilot, 'god', value == true)
+                                    end
                                 end,
                             })
                             if godToggle and type(godToggle.AddKeyPicker) == 'function' then
@@ -4209,6 +4213,13 @@ function Native.tabBox(captures)
                                 Text = 'Baiting',
                                 Default = false,
                                 Tooltip = 'Uses the UE background-position controller when that bridge is available.',
+                                Callback = function(value)
+                                    local env = (type(getgenv) == 'function' and getgenv()) or _G
+                                    local pilot = rawget(env, '__UECP_FEATURE_SET')
+                                    if type(pilot) == 'function' then
+                                        pcall(pilot, 'bait', value == true)
+                                    end
+                                end,
                             })
                             if baitToggle and type(baitToggle.AddKeyPicker) == 'function' then
                                 pcall(baitToggle.AddKeyPicker, baitToggle, 'ragebot_baiting_keybind', {
@@ -494178,9 +494189,7 @@ local function startGodModeController()
     -- Snapshot conflicting toggles before God Mode starts.
     local conflictingIds = {
         'ragebot_enabled',
-        'ragebot_baiting',
         'ragebot_underground',
-        'movement_fly',
         'anti_aim_enabled',
         'anti_aim_floor_hide', -- Underground / floor-hide option
     }
@@ -494317,7 +494326,26 @@ local function startGodModeController()
                 resetSticky(root)
             end
             if not stickyVoidCFrame then resetSticky(root) end
+            local toggles = rawget(env, 'Toggles')
+            local flyOn = type(toggles) == 'table' and toggles.movement_fly
+                and toggles.movement_fly.Value == true
+            local baitOn = type(toggles) == 'table' and toggles.ragebot_baiting
+                and toggles.ragebot_baiting.Value == true
+            if flyOn or baitOn then
+                -- Fly and baiting own the on-map movement path. The god toggle
+                -- remains checked and resumes when those controllers stop.
+                clearBridge()
+                restore()
+                env.__YUREI_GOD_NATIVE_ACTIVE = false
+                return
+            end
+            env.__YUREI_GOD_NATIVE_ACTIVE = true
             local now = os.clock()
+            local tune = rawget(env, '__UE_AUTO_TUNE')
+            if type(tune) ~= 'table' then tune = {} end
+            local profileMode = tune.ragebot_god_void_method or 'drift'
+            local profileRadius = math.clamp(tonumber(tune.ragebot_god_void_radius) or 60, 5, 150)
+            local profileDepth = math.clamp(tonumber(tune.ragebot_god_void_depth) or 3.5, 1, 5.5)
             local hit = stickyHealth and humanoid.Health < stickyHealth
             stickyHealth = humanoid.Health
             -- Use timed position changes, with a bounded reaction to observed health loss.
@@ -494325,9 +494353,14 @@ local function startGodModeController()
                 stickyAxis = stickyAxis == 1 and 3 or 1
                 stickySign = rng:NextInteger(0, 1) == 0 and -1 or 1
                 stickyLastChange = now
-                stickyNextChange = now + rng:NextNumber(0.18, 0.42)
+                local basePeriod = profileMode == 'quantum' and 0.24
+                    or profileMode == 'orbit' and 0.36 or 0.30
+                local period = math.clamp(basePeriod + (profileDepth - 3.5) * 0.015, 0.18, 0.45)
+                stickyNextChange = now + rng:NextNumber(period * 0.8, period * 1.2)
             end
-            stickyDistance = math.min(4194304, stickyDistance + 65536 * math.clamp(deltaTime or 0, 0, 0.05))
+            local driftScale = math.clamp(profileRadius / 60, 0.6, 1.6)
+            stickyDistance = math.min(4194304, stickyDistance
+                + 65536 * driftScale * math.clamp(deltaTime or 0, 0, 0.05))
             local position = root.Position
             local far = stickyDistance * stickySign
             local remotePosition = stickyAxis == 1
@@ -494354,22 +494387,10 @@ local function startGodModeController()
 
             if bridgePublishing then clearBridge() end
             env.__YUREI_GOD_NATIVE_BRIDGE = false
-            pendingRestore = {
-                root = root,
-                cframe = root.CFrame,
-                linearVelocity = root.AssemblyLinearVelocity,
-                angularVelocity = root.AssemblyAngularVelocity,
-            }
-            local wrote = pcall(function()
-                root.CFrame = stickyVoidCFrame
-                pendingRestore.applied = root.CFrame
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.AssemblyAngularVelocity = Vector3.zero
-            end)
-            if not wrote then restore() end
-            control.hideResultReason = nil
-            if not wrote then control.hideResultReason = 'position update failed' end
-            recordIndicatorResult('hideResult', wrote)
+            -- No unbridged character relocation: keep the original camera and
+            -- fly position stable instead of showing the void.
+            control.hideResultReason = 'background bridge unavailable; map view preserved'
+            recordIndicatorResult('hideResult', false)
         end)
     end
     local lib = rawget(env, 'Library')
@@ -497500,9 +497521,15 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             local liveGod = liveToggles.ragebot_god_mode or godToggle
                             local liveUnderground = liveToggles.ragebot_underground or ugToggle
                             local liveBaiting = liveToggles.ragebot_baiting or baitToggle
-                            return liveGod and liveGod.Value == true,
-                                liveUnderground and liveUnderground.Value == true,
-                                liveBaiting and liveBaiting.Value == true
+                            local flyToggle = liveToggles.movement_fly
+                            if flyToggle and flyToggle.Value == true then
+                                return false, false, false
+                            end
+                            local baitOn = liveBaiting and liveBaiting.Value == true or false
+                            -- Bait takes priority when both original toggles are enabled.
+                            return (liveGod and liveGod.Value == true and not baitOn) or false,
+                                (liveUnderground and liveUnderground.Value == true and not baitOn) or false,
+                                baitOn
                         end
 
                         local function syncCharacterVisibility()
@@ -497790,12 +497817,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             anti_aim_floor_hide = true,
                             ragebot_underground = true,
                             ragebot_void_spam = true,
-                            ragebot_god_mode = true,
                         }
                         local godConflictNames = {
                             anti_aim_floor_hide = true,
                             ragebot_underground = true,
-                            ragebot_baiting = true,
                         }
                         local suppressionOwners = {
                             baiting = { names = baitConflictNames, active = false },
@@ -497910,6 +497935,16 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         end
                         bindMovementToggle(ugToggle)
                         bindMovementToggle(ragebotToggle)
+                        local flyToggleBound = nil
+                        local function bindFlyToggle()
+                            local live = liveRegistry('Toggles') or {}
+                            local fly = live.movement_fly
+                            if fly and fly ~= flyToggleBound and type(fly.OnChanged) == 'function' then
+                                flyToggleBound = fly
+                                fly:OnChanged(updateGodModeWorker)
+                            end
+                        end
+                        bindFlyToggle()
 
                         local baitToggleBound = false
                         local function bindBaitToggle(toggle)
@@ -497939,6 +497974,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             repeat
                                 if not godModeAlive then return end
                                 local liveToggles = liveRegistry('Toggles') or {}
+                                bindFlyToggle()
                                 local changed = false
                                 if not godToggle and liveToggles.ragebot_god_mode then
                                     godToggle = liveToggles.ragebot_god_mode
@@ -503129,6 +503165,20 @@ do
         return toggle ~= nil and toggle.Value == true
     end
 
+    rawset(env, '__UECP_FEATURE_SET', function(name, on)
+        if not active or not definitions[name] then return end
+        local character = localPlayer and localPlayer.Character
+        local h = character and character:FindFirstChildOfClass('Humanoid')
+        local toggles = rawget(env, 'Toggles')
+        local fly = type(toggles) == 'table' and enabled(toggles, 'movement_fly')
+        local alive = h and h.Health > 0
+        local shouldRun = on == true and alive and not fly
+        update(name, shouldRun, character, alive and h.Health or 0,
+            alive and h.MaxHealth or 100, os.clock())
+        pilot.lastReason = shouldRun and (name .. ' enabled via original UI')
+            or (name .. ' disabled or paused')
+    end)
+
     local connections = {}
     local function stop()
         if not active then return end
@@ -503138,6 +503188,7 @@ do
         for name in pairs(definitions) do clear(name) end
         if rawget(env, '__UE_AUTO_TUNE') == overrides then rawset(env, '__UE_AUTO_TUNE', nil) end
         if rawget(env, '__UECP_AI') == pilot then rawset(env, '__UECP_AI', nil) end
+        rawset(env, '__UECP_FEATURE_SET', nil)
         if rawget(env, '__UECP_UNLOAD') == stop then rawset(env, '__UECP_UNLOAD', nil) end
         if rawget(env, '__UECP_AI_RESET') then rawset(env, '__UECP_AI_RESET', nil) end
     end
