@@ -7,7 +7,7 @@ local env = (type(getgenv) == "function") and getgenv() or _G
 if not rawget(env, "\0MSACv66") then
     rawset(env, "\0MSACv66", true)
 
-    local lp = game.Players.LocalPlayer
+    local lp = game.Players.LocalPlayer or game.Players.PlayerAdded:Wait()
 
     -- 1. Instantly kill the reporter functions (No hooks, No delays)
     local function kill_reporter()
@@ -8106,6 +8106,9 @@ function Native.recovered68_t(captures)
                 end
             end
 
+            if not value097 or not value097.CharacterAdded or not value097.CharacterRemoving then
+                return
+            end
             value100(value097.CharacterAdded:Connect(value309))
             value100(value097.CharacterRemoving:Connect(function(value320)
                 if value102 == value320 then
@@ -494158,7 +494161,8 @@ local function startGodModeController()
         pcall(previousSetter, false)
     end
     local rs = game:GetService('RunService')
-    local player = game:GetService('Players').LocalPlayer
+    local playersService = game:GetService('Players')
+    local player = playersService.LocalPlayer or playersService.PlayerAdded:Wait()
     local active, root = false, nil
     local stickyVoidCFrame, stickyAxis = nil, nil
     local stickyDistance, stickySign = 1048576, 1
@@ -494387,7 +494391,8 @@ do
     if existing and existing.localController then existing.destroy() existing = nil end
     if not existing then
         local run = game:GetService('RunService')
-        local player = game:GetService('Players').LocalPlayer
+        local playersService = game:GetService('Players')
+        local player = playersService.LocalPlayer or playersService.PlayerAdded:Wait()
         local owners, snapshot = {}, nil
         local closed, sequence = false, 0
         local bridge = {localController = true}
@@ -494801,7 +494806,8 @@ local function __yokai_install_native_firerate()
     end
 
     local function applyCharacterHitboxes(multiplier)
-        local player = game:GetService('Players').LocalPlayer
+        local playersService = game:GetService('Players')
+        local player = playersService.LocalPlayer or playersService.PlayerAdded:Wait()
         local character = player and player.Character
         if not character then return end
         for _, part in ipairs(character:GetDescendants()) do
@@ -494850,7 +494856,8 @@ local function __yokai_install_native_firerate()
     end
 
     local function applyEquippedMeleeData(multiplier)
-        local player = game:GetService('Players').LocalPlayer
+        local playersService = game:GetService('Players')
+        local player = playersService.LocalPlayer or playersService.PlayerAdded:Wait()
         local character = player and player.Character
         if not character then return end
         for _, object in ipairs(character:GetDescendants()) do
@@ -494977,7 +494984,7 @@ local function __yokai_install_mobile_fly()
     local Players = game:GetService('Players')
     local RunService = game:GetService('RunService')
     local UIS = game:GetService('UserInputService')
-    local player = Players.LocalPlayer
+    local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
     local active, velocity, gyro, root, humanoid, renderConnection = false
     local originalPlatformStand = nil
     local controlModule = nil
@@ -495121,7 +495128,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                     local players = game:GetService('Players')
                     local runService = game:GetService('RunService')
                     local userInputService = game:GetService('UserInputService')
-                    local localPlayer = players.LocalPlayer
+                    local localPlayer = players.LocalPlayer or players.PlayerAdded:Wait()
                     local genv = (type(getgenv) == 'function' and getgenv()) or env
                     genv.__UE_ADDON_READY = false
                     genv.__UE_ADDON_ERROR = nil
@@ -501078,7 +501085,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         local glowOn, glowIntensity, glowSize = false, 65, 3
                         local waveOn, waveMode, waveSpeed = false, 'Wave', 40
                         local applying = false
-                        local strokes, gradients, sideConns = {}, {}, {}
+                        local strokes = {}
                         local vconn, lastTick = nil, -1
                         local c1, c2 = Color3.fromRGB(255, 60, 120), Color3.fromRGB(60, 120, 255)
 
@@ -501113,21 +501120,45 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             library.UpdateColorsUsingRegistry = wrapped
                         end
 
-                        local function glowTrans() return math.clamp(0.78 - (glowIntensity / 100) * 0.68, 0.08, 0.82) end
-                        local function styleStroke(s) s.Color = curAccent() s.Thickness = glowSize s.Transparency = glowTrans() end
                         local function wantGlow() return glowOn or waveOn end
                         local function addGlow(frame)
                             if not wantGlow() or strokes[frame] or not frame or not frame.Parent or not frame:IsA('GuiObject') then return end
-                            local s = Instance.new('UIStroke')
-                            s.Name = 'UnnamedEnhancementsGlow'
-                            s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-                            styleStroke(s)
-                            s.Parent = frame
-                            strokes[frame] = s
+                            local halo = Instance.new('ScreenGui')
+                            halo.Name = 'DevKageNeonHalo'
+                            halo.Enabled = false
+                            halo.ResetOnSpawn = false
+                            halo.IgnoreGuiInset = screenGui.IgnoreGuiInset
+                            halo.DisplayOrder = screenGui.DisplayOrder - 1
+                            halo.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+                            local layers = {}
+                            for i = 18, 1, -1 do
+                                local layer = Instance.new('Frame')
+                                layer.Name = 'HaloFalloff'
+                                layer.BorderSizePixel = 0
+                                layer.BackgroundColor3 = Color3.new(1, 1, 1)
+                                layer.BackgroundTransparency = 1
+                                layer.Active = false
+                                layer.Selectable = false
+                                layer.ZIndex = 19 - i
+                                local corner = Instance.new('UICorner')
+                                corner.Parent = layer
+                                local gradient = Instance.new('UIGradient')
+                                gradient.Color = ColorSequence.new({
+                                    ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 30, 120)),
+                                    ColorSequenceKeypoint.new(0.25, Color3.fromRGB(170, 40, 255)),
+                                    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(30, 190, 255)),
+                                    ColorSequenceKeypoint.new(0.75, Color3.fromRGB(40, 255, 160)),
+                                    ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 190, 30)),
+                                })
+                                gradient.Parent = layer
+                                layer.Parent = halo
+                                layers[#layers + 1] = {frame=layer, corner=corner, gradient=gradient, step=i}
+                            end
+                            halo.Parent = screenGui.Parent
+                            strokes[frame] = {gui=halo, layers=layers}
                         end
                         local function removeGlow()
-                            for f, s in pairs(strokes) do pcall(s.Destroy, s) strokes[f] = nil end
-                            gradients = {}
+                            for f, s in pairs(strokes) do s.gui:Destroy() strokes[f] = nil end
                         end
                         local function windowFrame()
                             local ok, sides = pcall(settingsTab.GetSides, settingsTab)
@@ -501137,26 +501168,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             while f.Parent and f.Parent ~= screenGui do f = f.Parent end
                             return f.Parent == screenGui and f or nil
                         end
-                        local function eachTab(fn)
-                            for _, tab in pairs(deTabs) do
-                                if type(tab) == 'table' and type(tab.GetSides) == 'function' then
-                                    local ok, sides = pcall(tab.GetSides, tab)
-                                    if ok and type(sides) == 'table' then
-                                        for _, side in pairs(sides) do if typeof(side) == 'Instance' then fn(side) end end
-                                    end
-                                end
-                            end
-                        end
                         local function applyGlowAll()
                             local w = windowFrame()
                             if w then addGlow(w) end
-                            eachTab(function(side) for _, ch in ipairs(side:GetChildren()) do addGlow(ch) end end)
                         end
-                        eachTab(function(side)
-                            sideConns[#sideConns + 1] = side.ChildAdded:Connect(function(ch)
-                                if wantGlow() then task.defer(addGlow, ch) end
-                            end)
-                        end)
 
                         local function lerpC(a, b, t) return a:Lerp(b, math.clamp(t, 0, 1)) end
                         local lightning = { nextAt = 0, level = 0 }
@@ -501183,39 +501198,38 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             return c1
                         end
                         local function updateGradients(now)
-                            for frame, stroke in pairs(strokes) do
-                                local g = gradients[stroke]
-                                if waveOn then
-                                    if not g or not g.Parent then
-                                        g = Instance.new('UIGradient')
-                                        g.Parent = stroke
-                                        gradients[stroke] = g
+                            for frame, halo in pairs(strokes) do
+                                if not frame.Parent then
+                                    halo.gui:Destroy()
+                                    strokes[frame] = nil
+                                else
+                                    halo.gui.Enabled = screenGui.Enabled and frame.Visible
+                                    halo.gui.DisplayOrder = screenGui.DisplayOrder - 1
+                                    local position, size = frame.AbsolutePosition, frame.AbsoluteSize
+                                    local geometryChanged = halo.position ~= position or halo.size ~= size or halo.spread ~= glowSize
+                                    local intensityChanged = halo.intensity ~= glowIntensity
+                                    for _, layer in ipairs(halo.layers) do
+                                        if geometryChanged then
+                                            local radius = layer.step * (1 + glowSize * 0.65)
+                                            layer.frame.Position = UDim2.fromOffset(position.X - radius, position.Y - radius)
+                                            layer.frame.Size = UDim2.fromOffset(size.X + radius * 2, size.Y + radius * 2)
+                                            layer.corner.CornerRadius = UDim.new(0, radius + 3)
+                                        end
+                                        if intensityChanged then
+                                            layer.frame.BackgroundTransparency = 1 - (glowIntensity / 100) * 0.14 * math.exp(-layer.step * layer.step / 110)
+                                        end
+                                        layer.gradient.Enabled = glowOn or waveMode == 'Rainbow Wave'
+                                        layer.frame.BackgroundColor3 = layer.gradient.Enabled and Color3.new(1, 1, 1) or curAccent()
+                                        layer.gradient.Rotation = (now * 24) % 360
                                     end
-                                    local a, b = c1, c2
-                                    if waveMode == 'Rainbow Wave' then
-                                        g.Color = ColorSequence.new({
-                                            ColorSequenceKeypoint.new(0, Color3.fromHSV(0.0, 0.85, 1)),
-                                            ColorSequenceKeypoint.new(0.33, Color3.fromHSV(0.33, 0.85, 1)),
-                                            ColorSequenceKeypoint.new(0.66, Color3.fromHSV(0.66, 0.85, 1)),
-                                            ColorSequenceKeypoint.new(1, Color3.fromHSV(0.99, 0.85, 1)),
-                                        })
-                                    else
-                                        g.Color = ColorSequence.new({
-                                            ColorSequenceKeypoint.new(0, a),
-                                            ColorSequenceKeypoint.new(0.5, b),
-                                            ColorSequenceKeypoint.new(1, a),
-                                        })
-                                    end
-                                    g.Offset = Vector2.new(((now * waveSpeed / 100) % 2) - 1, 0)
-                                elseif g then
-                                    g:Destroy()
-                                    gradients[stroke] = nil
+                                    halo.position, halo.size, halo.spread, halo.intensity = position, size, glowSize, glowIntensity
                                 end
                             end
                         end
 
                         local function tick()
                             local now = os.clock()
+                            if wantGlow() then updateGradients(now) end
                             if now - lastTick < 0.03 then return end
                             lastTick = now
                             if rainbowOn then
@@ -501223,18 +501237,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             elseif waveOn then
                                 applyAccent(waveColorAt(now))
                             end
-                            if wantGlow() then
-                                for f, s in pairs(strokes) do
-                                    if f.Parent and s.Parent then
-                                        if not waveOn then styleStroke(s) else s.Color = Color3.new(1, 1, 1) s.Thickness = glowSize s.Transparency = glowTrans() end
-                                    else strokes[f] = nil end
-                                end
-                                updateGradients(now)
-                            end
                         end
                         local function updateConn()
                             local need = rainbowOn or glowOn or waveOn
-                            if need and not vconn then vconn = runService.Heartbeat:Connect(tick)
+                            if need and not vconn then vconn = runService.RenderStepped:Connect(tick)
                             elseif not need and vconn then vconn:Disconnect() vconn = nil end
                         end
 
@@ -501288,7 +501294,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         wDep:SetupDependencies({ { waveT, true } })
 
                         glowT = addToggle(box, 'DE_UIGlow', {
-                            Text = 'UI Glow', Default = false, Tooltip = 'Accent coloured glow around the window and sections.',
+                            Text = 'UI Glow', Default = false, Tooltip = 'Soft animated RGB halo around the window.',
                             Callback = function(v)
                                 v = v == true
                                 if v == glowOn then return end
@@ -501299,13 +501305,12 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         })
                         local gDep = box:AddDependencyBox()
                         addSlider(gDep, 'DE_GlowIntensity', { Text = 'Glow Intensity', Default = 65, Min = 10, Max = 100, Suffix = '%', Callback = function(v) glowIntensity = v end })
-                        addSlider(gDep, 'DE_GlowSize', { Text = 'Glow Size', Default = 3, Min = 1, Max = 6, Suffix = ' px', Callback = function(v) glowSize = v end })
+                        addSlider(gDep, 'DE_GlowSize', { Text = 'Glow Size', Default = 3, Min = 1, Max = 6, Callback = function(v) glowSize = v end })
                         gDep:SetupDependencies({ { glowT, true } })
 
                         onCleanup(function()
                             rainbowOn, glowOn, waveOn = false, false, false
                             if vconn then vconn:Disconnect() vconn = nil end
-                            for _, c in ipairs(sideConns) do c:Disconnect() end
                             removeGlow()
                             if library.UpdateColorsUsingRegistry == wrapped and origUpdate then library.UpdateColorsUsingRegistry = origUpdate end
                             applyAccent(baseAccent)
@@ -501639,7 +501644,7 @@ end)
 task.spawn(function()
     local env = (type(getgenv) == 'function' and getgenv()) or _G
     local players = game:GetService('Players')
-    local player = players.LocalPlayer
+    local player = players.LocalPlayer or players.PlayerAdded:Wait()
     local library, misc
     for _ = 1, 120 do
         library = rawget(sharedEnv, 'Library') or rawget(env, 'Library')
@@ -502337,7 +502342,8 @@ do
         local optionsTab = optionsTabbox and optionsTabbox:AddTab('options')
         if not optionsTab then return false end
 
-        local player = game:GetService('Players').LocalPlayer
+        local playersService = game:GetService('Players')
+        local player = playersService.LocalPlayer or playersService.PlayerAdded:Wait()
         local runService = game:GetService('RunService')
         local box = optionsTab
         local toggle = box:AddToggle('esp_self', {
@@ -502799,7 +502805,7 @@ do
 
     local players = game:GetService('Players')
     local runService = game:GetService('RunService')
-    local localPlayer = players.LocalPlayer
+    local localPlayer = players.LocalPlayer or players.PlayerAdded:Wait()
     local lockedPlayer, lockedScore, lockedAt, lastCharacter, lockedSnapshot
     local connection
 
