@@ -502985,4 +502985,591 @@ do
 end
 
 
+
+-- UE Combat+ v1.1: optional, no extra global namecall hook.
+do
+-- ============================================================
+-- UE Combat+ v1.1 reference integration (no startup global hook)
+-- Add-on isolated from native UI; load after main script.
+-- WARNING: visual client positioning does not guarantee server immunity.
+-- ============================================================
+--!nocheck
+-- ============================================================
+--  UE Combat+  v1.1  (kick fix)
+--  Add-on for dev-enhancements. Load AFTER the main script.
+-- ============================================================
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(rawget(env, "__UECP_UNLOAD")) == "function" then pcall(rawget(env, "__UECP_UNLOAD")) end
+if rawget(env, "\0UECP2") then return end
+rawset(env, "\0UECP2", true)
+
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local lp         = Players.LocalPlayer
+
+local S = {
+    assist = false, predict = 0.55, hitChance = 92, spread = 0.35, fov = 140,
+    mode = "Threat", sticky = true, stickiness = 55, wallCheck = true,
+    avoidDeflect = true, avoidShield = true,
+    god = false, godDepth = 5.5, godAuto = true, godHide = true,
+    bait = false, baitMode = "Adaptive", aggression = 1.0,
+    indGod = true, indBait = true,
+}
+
+local PRIORITY = {}
+env.__UECP_PRIORITY = PRIORITY
+env.__UECP_SET_PRIORITY = function(id, on)
+    if on == false then PRIORITY[id] = nil else PRIORITY[id] = true end
+end
+
+local function character() return lp.Character end
+local function rootPart()
+    local c = lp.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function humanoid()
+    local c = lp.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+local conns = {}
+local function track(c) table.insert(conns, c) return c end
+
+local function rayFilter(extra)
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    local list = { workspace.CurrentCamera }
+    if lp.Character then table.insert(list, lp.Character) end
+    if extra then table.insert(list, extra) end
+    rp.FilterDescendantsInstances = list
+    rp.IgnoreWater = true
+    return rp
+end
+
+local function floorYAt(pos)
+    local hit = workspace:Raycast(pos + Vector3.new(0, 4, 0), Vector3.new(0, -60, 0), rayFilter())
+    return hit and hit.Position.Y or nil
+end
+
+-- bait direction must exist before godStep reads it
+local baitDir = nil
+
+-- ==================================================================
+--  GOD MODE  (cell below the floor, camera lifted to surface)
+-- ==================================================================
+local god = { cf = nil, parts = {}, floorY = nil, lastRecal = 0, bound = false, surf = nil, nextHide = 0 }
+
+local function godCapture()
+    god.parts = {}
+    local c = character()
+    if not c then return end
+    for _, p in ipairs(c:GetDescendants()) do
+        if p:IsA("BasePart") then
+            table.insert(god.parts, { p = p, tr = p.Transparency, cc = p.CanCollide })
+            pcall(function()
+                if S.godHide then p.Transparency = 1 end
+                p.CanCollide = false
+            end)
+        end
+    end
+end
+
+local function godRestoreParts()
+    for _, d in ipairs(god.parts) do
+        if d.p and d.p.Parent then
+            pcall(function()
+                d.p.Transparency = d.tr
+                d.p.CanCollide = d.cc
+            end)
+        end
+    end
+    god.parts = {}
+end
+
+local function godDisable()
+    if not S.god then return end
+    S.god = false
+    if god.bound then
+        pcall(function() RunService:UnbindFromRenderStep("UECP_Cam") end)
+        god.bound = false
+    end
+    godRestoreParts()
+    local r = rootPart()
+    if r and god.surf then
+        pcall(function()
+            r.AssemblyLinearVelocity = Vector3.zero
+            r.CFrame = CFrame.new(god.surf, god.surf + (god.cf and god.cf.LookVector or Vector3.new(0, 0, -1)))
+        end)
+    end
+    god.cf, god.surf, god.floorY = nil, nil, nil
+end
+
+local function godEnable()
+    if S.god then return end
+    local nativeToggle = rawget(env, "Toggles")
+    if type(nativeToggle) == "table" and nativeToggle.ragebot_god_mode
+        and nativeToggle.ragebot_god_mode.Value then return end
+    local r = rootPart()
+    if not (r and humanoid()) then return end
+    S.god = true
+    god.cf = r.CFrame
+    god.floorY = floorYAt(r.Position)
+    god.lastRecal = os.clock()
+    godCapture()
+    if not god.bound then
+        god.bound = true
+        RunService:BindToRenderStep("UECP_Cam", 201, function()
+            if not S.god then return end
+            local c = workspace.CurrentCamera
+            if c then c.CFrame = c.CFrame + Vector3.new(0, S.godDepth, 0) end
+        end)
+    end
+end
+
+env.__UECP_GOD_SET = function(on) if on then godEnable() else godDisable() end end
+
+local function godStep(dt)
+    if not S.god then return end
+    local r, h = rootPart(), humanoid()
+    if not (r and h and h.Health > 0) then return end
+
+    local c = workspace.CurrentCamera
+    local look = c and c.CFrame.LookVector or Vector3.new(0, 0, -1)
+    local rot = CFrame.Angles(0, math.atan2(-look.X, -look.Z), 0)
+    if not god.cf then god.cf = CFrame.new(r.Position) * rot end
+
+    local move = (baitDir and baitDir.Magnitude > 0) and baitDir or h.MoveDirection
+    if move.Magnitude > 0 then
+        local spd = math.max(h.WalkSpeed, 9)
+        god.cf = CFrame.new(god.cf.Position + move.Unit * (spd * dt)) * rot
+    else
+        god.cf = CFrame.new(god.cf.Position) * rot
+    end
+
+    local now = os.clock()
+    if now - god.lastRecal > 0.25 then
+        god.lastRecal = now
+        local fy = floorYAt(god.cf.Position)
+        if fy then god.floorY = fy end
+    end
+
+    local depth = S.godDepth
+    if S.godAuto and god.floorY then
+        depth = math.clamp(2.6 + (r.Position.Y - god.floorY), 3.5, 7.5)
+    end
+
+    local cellY = (god.floorY or (r.Position.Y - 3)) - depth
+    god.surf = Vector3.new(god.cf.Position.X, (god.floorY or r.Position.Y), god.cf.Position.Z)
+
+    -- snap back if the game teleported us above the cell
+    if r.Position.Y > cellY + 18 then
+        god.cf = CFrame.new(r.Position) * rot
+        god.floorY = floorYAt(r.Position)
+    end
+
+    r.AssemblyLinearVelocity = Vector3.zero
+    r.AssemblyAngularVelocity = Vector3.zero
+    r.CFrame = CFrame.new(god.cf.Position.X, cellY, god.cf.Position.Z) * rot
+
+    if S.godHide and now > god.nextHide then
+        god.nextHide = now + 0.4
+        for _, d in ipairs(god.parts) do
+            if d.p and d.p.Parent and d.p.Transparency < 1 then
+                pcall(function() d.p.Transparency = 1 end)
+            end
+        end
+    end
+end
+
+track(lp.CharacterAdded:Connect(function()
+    task.wait(0.45)
+    if S.god then S.god = false godEnable() end
+end))
+
+-- ==================================================================
+--  BAITING
+-- ==================================================================
+local bait = {
+    target = nil, prof = 1, t = 0, window = 0, taken = 0, dealt = 0,
+    lastHP = nil, tHP = nil, dwell = 0, nextMove = 0,
+    scores = { 0, 0, 0, 0, 0 }, counts = { 1, 1, 1, 1, 1 }, memory = {},
+}
+
+local PROFILES = {
+    { name = "Hold",      f = function() return 0 end },
+    { name = "Weave",     f = function(t) return math.sin(t * 6.5) * 2.0 end },
+    { name = "Feint",     f = function(t) return (math.floor(t * 3) % 2 == 0) and 2.6 or -2.8 end },
+    { name = "Orbit",     f = function(t) return math.sin(t * 1.5) * 7.0 end },
+    { name = "Backpedal", f = function(t) return -2.8 end },
+}
+
+local function baitTarget()
+    local my = rootPart()
+    if not my then return nil end
+    local best, bestScore = nil, math.huge
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= lp and pl.Character then
+            local r = pl.Character:FindFirstChild("HumanoidRootPart")
+            local h = pl.Character:FindFirstChildOfClass("Humanoid")
+            if r and h and h.Health > 0 then
+                local d = (r.Position - my.Position).Magnitude
+                if d <= 34 then
+                    local kat = pl.Character:FindFirstChild("Katana")
+                    local defl = kat and kat:FindFirstChild("Deflecting") and kat.Deflecting.Value == true
+                    local sc = d + (defl and 6 or 0) - (PRIORITY[pl.UserId] and 20 or 0)
+                    if sc < bestScore then best, bestScore = { pl = pl, root = r }, sc end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function baitEnable()
+    local nativeToggle = rawget(env, "Toggles")
+    if type(nativeToggle) == "table" and nativeToggle.ragebot_baiting
+        and nativeToggle.ragebot_baiting.Value then return end
+    S.bait = true
+end
+local function baitDisable()
+    S.bait = false
+    baitDir = nil
+    local h = humanoid()
+    if h then pcall(function() h:Move(Vector3.zero, false) end) end
+end
+env.__UECP_BAIT_SET = function(on) if on then baitEnable() else baitDisable() end end
+
+local function baitStep(dt)
+    if not S.bait then baitDir = nil return end
+    local my, h = rootPart(), humanoid()
+    if not (my and h and h.Health > 0) then baitDir = nil return end
+
+    local tgt = baitTarget()
+    if not tgt then
+        bait.target = nil
+        baitDir = nil
+        if not S.god then h:Move(Vector3.zero, false) end
+        return
+    end
+
+    if not bait.target or bait.target.pl ~= tgt.pl then
+        bait.target = tgt
+        bait.t, bait.window, bait.taken, bait.dealt = 0, 0, 0, 0
+        bait.lastHP = h.Health
+        local th = tgt.root.Parent and tgt.root.Parent:FindFirstChildOfClass("Humanoid")
+        bait.tHP = th and th.Health
+        bait.prof = bait.memory[tgt.pl.UserId] or 1
+        bait.dwell = 0
+    end
+
+    bait.t += dt
+    bait.dwell += dt
+    bait.window += dt
+
+    if bait.lastHP and h.Health < bait.lastHP then bait.taken += bait.lastHP - h.Health end
+    bait.lastHP = h.Health
+    local th = tgt.root.Parent and tgt.root.Parent:FindFirstChildOfClass("Humanoid")
+    if th then
+        if bait.tHP and th.Health < bait.tHP then bait.dealt += bait.tHP - th.Health end
+        bait.tHP = th.Health
+    end
+
+    if bait.window >= 1.2 or bait.taken >= h.MaxHealth * 0.28 then
+        local reward = math.clamp(
+            (bait.dealt / math.max(1, h.MaxHealth)) - 0.7 * (bait.taken / math.max(1, h.MaxHealth)), -1, 1)
+        bait.scores[bait.prof] = bait.scores[bait.prof] * 0.75 + reward * 0.25
+        bait.counts[bait.prof] += 1
+        local total = 0
+        for i = 1, #PROFILES do total += bait.counts[i] end
+        local pick, best = bait.prof, -math.huge
+        for i = 1, #PROFILES do
+            local est = bait.scores[i] + 0.3 * math.sqrt(math.log(total + 1) / bait.counts[i])
+            if i ~= bait.prof and est > best then pick, best = i, est end
+        end
+        if pick ~= bait.prof and bait.dwell >= 0.9 then
+            bait.prof, bait.dwell = pick, 0
+            bait.memory[tgt.pl.UserId] = pick
+        end
+        bait.window, bait.taken, bait.dealt = 0, 0, 0
+    end
+
+    local toT = (tgt.root.Position - my.Position) * Vector3.new(1, 0, 1)
+    local dist = toT.Magnitude
+    local toward = dist > 0.1 and toT.Unit or Vector3.zero
+    local perp = Vector3.new(-toward.Z, 0, toward.X)
+
+    local hold = 7.0 / math.max(0.35, S.aggression)
+    if h.Health < h.MaxHealth * 0.35 then hold += 3.5 end
+
+    local desired = tgt.root.Position + toward * -hold + perp * PROFILES[bait.prof].f(bait.t)
+    local delta = Vector3.new(desired.X - my.Position.X, 0, desired.Z - my.Position.Z)
+
+    if delta.Magnitude > 1.2 then
+        baitDir = delta.Unit
+        if not S.god and os.clock() >= bait.nextMove then
+            bait.nextMove = os.clock() + 0.05
+            h:Move(baitDir, false)
+        end
+    else
+        baitDir = nil
+        if not S.god and os.clock() >= bait.nextMove then
+            bait.nextMove = os.clock() + 0.05
+            h:Move(Vector3.zero, false)
+        end
+    end
+end
+
+-- ==================================================================
+--  RAGEBOT ASSIST
+-- ==================================================================
+local inHook = false
+local pick = { t = 0, tgt = nil, origin = nil }
+
+local function hitPart(pl)
+    local c = pl.Character
+    if not c then return nil end
+    return c:FindFirstChild("Head") or c:FindFirstChild("HumanoidRootPart")
+end
+
+local function isDeflecting(pl)
+    local c = pl.Character
+    if not c then return false end
+    local kat = c:FindFirstChild("Katana")
+    local d = kat and kat:FindFirstChild("Deflecting")
+    return d ~= nil and d.Value == true
+end
+
+local function shielded(pl, origin)
+    local c = pl.Character
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    if not r then return false end
+    if not (c:FindFirstChild("Riot Shield") or c:FindFirstChild("Shield")) then return false end
+    return r.CFrame.LookVector:Dot((origin - r.Position).Unit) < -0.15
+end
+
+local function visible(from, to, targetChar)
+    return workspace:Raycast(from, to - from, rayFilter(targetChar)) == nil
+end
+
+local function pickTarget(origin)
+    local my, c = rootPart(), workspace.CurrentCamera
+    if not (my and c) then return nil end
+    local center = c.ViewportSize / 2
+    local best, bestScore = nil, math.huge
+    local now = os.clock()
+
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= lp and pl.Character then
+            local h = pl.Character:FindFirstChildOfClass("Humanoid")
+            local r = pl.Character:FindFirstChild("HumanoidRootPart")
+            if h and r and h.Health > 0 then
+                local dist = (r.Position - my.Position).Magnitude
+                if dist <= 500 then
+                    local part = hitPart(pl)
+                    local skip = part == nil
+                    if not skip and S.avoidDeflect and isDeflecting(pl) then skip = true end
+                    if not skip and S.avoidShield and shielded(pl, origin) then skip = true end
+                    if not skip then
+                        local sp, on = c:WorldToViewportPoint(r.Position)
+                        local fovDist = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                        if on and fovDist <= S.fov then
+                            local score
+                            if S.mode == "Lowest Health" then score = h.Health * 10
+                            elseif S.mode == "Closest" then score = dist
+                            elseif S.mode == "Crosshair" then score = fovDist
+                            else score = h.Health * 0.6 + dist * 0.25 + fovDist * 0.35 end
+                            if PRIORITY[pl.UserId] then score -= 400 end
+                            if S.sticky and pick.tgt and pick.tgt.pl == pl then
+                                score *= (1 - math.clamp(S.stickiness, 0, 95) / 100)
+                            end
+                            if S.wallCheck and not visible(origin, part.Position, pl.Character) then
+                                score += 250
+                            end
+                            if score < bestScore then
+                                best, bestScore = { pl = pl, root = r, part = part }, score
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- cached target: at most 20 full scans per second
+local function currentTarget(origin)
+    local now = os.clock()
+    if pick.tgt and now - pick.t < 0.05 and pick.origin
+        and (pick.origin - origin).Magnitude < 10 and pick.tgt.part
+        and pick.tgt.part.Parent then
+        return pick.tgt
+    end
+    local tgt = pickTarget(origin)
+    pick.t, pick.tgt, pick.origin = now, tgt, origin
+    return tgt
+end
+
+local function perturb(dir, deg)
+    if deg <= 0 then return dir end
+    local a = math.random() * math.pi * 2
+    local r = math.rad(deg) * math.sqrt(math.random())
+    local up = math.abs(dir.Y) > 0.99 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)
+    local right = dir:Cross(up)
+    if right.Magnitude < 1e-4 then right = Vector3.new(1, 0, 0) end
+    right = right.Unit
+    local up2 = right:Cross(dir).Unit
+    return (dir + right * (math.cos(a) * r) + up2 * (math.sin(a) * r)).Unit
+end
+
+local function computeDir(origin, fallback, len)
+    local tgt = currentTarget(origin)
+    if not tgt then return fallback end
+    local aim = tgt.part.Position
+    if S.predict > 0 then
+        aim = aim + tgt.root.AssemblyLinearVelocity * ((aim - origin).Magnitude / 900) * S.predict
+    end
+    local dir = aim - origin
+    if dir.Magnitude < 1e-3 then return fallback end
+    dir = dir.Unit
+    if math.random(1, 100) > S.hitChance then
+        dir = perturb(dir, math.max(0.25, S.spread))
+    else
+        dir = perturb(dir, S.spread * 0.12)
+    end
+    return dir
+end
+
+-- The native script owns weapon raycasts. Installing a second global
+-- __namecall interceptor on startup can interfere with the existing owner.
+-- Combat+ Assist remains disabled until a native integration API is available.
+
+-- ==================================================================
+--  INDICATORS
+-- ==================================================================
+local draw = {}
+local function newDrawing(k)
+    if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then return nil end
+    local ok, d = pcall(Drawing.new, k)
+    return ok and d or nil
+end
+
+local function ensure()
+    if not draw.g then
+        draw.g = newDrawing("Text")
+        if draw.g then
+            draw.g.Size, draw.g.Center, draw.g.Outline, draw.g.Font = 14, true, true, 2
+            draw.g.Color = Color3.fromRGB(120, 200, 255)
+        end
+    end
+    if not draw.b then
+        draw.b = newDrawing("Text")
+        if draw.b then
+            draw.b.Size, draw.b.Center, draw.b.Outline, draw.b.Font = 14, true, true, 2
+            draw.b.Color = Color3.fromRGB(255, 190, 80)
+        end
+    end
+end
+
+local function place(ind, ch, text, offY)
+    if not ind then return end
+    local c = workspace.CurrentCamera
+    if not (ch and c) then ind.Visible = false return end
+    local r = ch:FindFirstChild("HumanoidRootPart")
+    if not r then ind.Visible = false return end
+    local sp, on = c:WorldToViewportPoint(r.Position + Vector3.new(0, offY, 0))
+    if not on then ind.Visible = false return end
+    ind.Position, ind.Text, ind.Visible = Vector2.new(sp.X, sp.Y), text, true
+end
+
+local function indicatorStep()
+    ensure()
+    place(draw.g, (S.god and S.indGod) and character() or nil, "god mode", 3.6)
+    place(draw.b, (S.bait and S.indBait) and character() or nil, "bait: " .. PROFILES[bait.prof].name, 3.0)
+end
+
+-- ==================================================================
+--  LOOPS
+-- ==================================================================
+local lastT = os.clock()
+track(RunService.Stepped:Connect(function(_, dt)
+    if not lp.Parent then return end
+    dt = math.clamp(dt, 0, 0.1)
+    if S.god then pcall(godStep, dt) end
+end))
+
+track(RunService.Heartbeat:Connect(function()
+    local now = os.clock()
+    local dt = math.clamp(now - lastT, 0, 0.1)
+    lastT = now
+    if not lp.Parent then return end
+    if S.bait then pcall(baitStep, dt) end
+    if S.god or S.bait then pcall(indicatorStep) end
+end))
+
+-- ==================================================================
+--  UI
+-- ==================================================================
+task.spawn(function()
+    local deadline = os.clock() + 12
+    local tab
+    while os.clock() < deadline and not tab do
+        local tabs = rawget(env, "__MUE_TABS")
+        if type(tabs) == "table" then
+            for k, v in pairs(tabs) do
+                if type(k) == "string" and k:lower():find("rage") then tab = v break end
+            end
+        end
+        task.wait(0.25)
+    end
+    if not tab then return end
+    local g = rawget(env, "__UECP_RAGE_GROUP")
+    if not g then return end
+
+    g:AddToggle("uecp_god", { Text = "God Mode+", Default = false,
+        Callback = function(v) env.__UECP_GOD_SET(v) end })
+    g:AddSlider("uecp_depth", { Text = "Cell Depth", Min = 3, Max = 12, Default = 5.5, Rounding = 1,
+        Callback = function(v) S.godDepth = v end })
+    g:AddToggle("uecp_auto", { Text = "Auto Depth", Default = true,
+        Callback = function(v) S.godAuto = v end })
+    g:AddToggle("uecp_hide", { Text = "Hide Own Body", Default = true,
+        Callback = function(v) S.godHide = v end })
+
+    g:AddToggle("uecp_bait", { Text = "Baiting+", Default = false,
+        Callback = function(v) env.__UECP_BAIT_SET(v) end })
+    g:AddDropdown("uecp_baitmode", { Text = "Bait Style",
+        Values = { "Adaptive", "Hold", "Weave", "Feint", "Orbit", "Backpedal" }, Default = "Adaptive",
+        Callback = function(v) S.baitMode = v end })
+    g:AddSlider("uecp_aggr", { Text = "Aggression", Min = 0.4, Max = 2.5, Default = 1.0, Rounding = 1,
+        Callback = function(v) S.aggression = v end })
+    g:AddBlank(4)
+end)
+
+-- ==================================================================
+--  PANIC / UNLOAD
+-- ==================================================================
+env.__UECP_PANIC = function()
+    S.assist = false
+    godDisable()
+    baitDisable()
+end
+
+env.__UECP_UNLOAD = function()
+    godDisable()
+    baitDisable()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    table.clear(conns)
+    for _, d in pairs(draw) do if d then pcall(function() d:Remove() end) end end
+    rawset(env, "\0UECP2", nil)
+    rawset(env, "__UECP_GOD_SET", nil)
+    rawset(env, "__UECP_BAIT_SET", nil)
+    rawset(env, "__UECP_UNLOAD", nil)
+    rawset(env, "__UECP_PANIC", nil)
+    rawset(env, "__UECP_PRIORITY", nil)
+    rawset(env, "__UECP_SET_PRIORITY", nil)
+end
+
+print("[UE Combat+] v1.1 loaded")
+end
+
 return result
