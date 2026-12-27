@@ -502992,134 +502992,197 @@ end
 
 
 
--- Background adaptive tuning for native God Mode and Baiting.
--- No extra UI, movement controller, or camera interception.
+-- UE Combat+ v1.5 Pilot concepts adapted for the native controller.
+-- There is no Combat+ UI, second camera controller, raycast hook, hitbox edit,
+-- direct character teleport, or replacement for the existing native features.
 do
     local env = (type(getgenv) == 'function' and getgenv()) or _G
-    if type(rawget(env, '__UECP_UNLOAD')) == 'function' then
-        pcall(rawget(env, '__UECP_UNLOAD'))
-    end
+    local previous = rawget(env, '__UECP_UNLOAD')
+    if type(previous) == 'function' then pcall(previous) end
+
     local Players = game:GetService('Players')
     local RunService = game:GetService('RunService')
-    local lp = Players.LocalPlayer
-    local active = true
-    local tuning = {}
-    env.__UE_AUTO_TUNE = tuning
+    local localPlayer = Players.LocalPlayer
+    local active, elapsed = true, 0
 
-    local modes = {
+    -- Read by getGodModeOption/getGodModeChoice in the native movement controller.
+    -- These overrides exist only while their original toggle owns the feature.
+    local overrides = {}
+    rawset(env, '__UE_AUTO_TUNE', overrides)
+
+    -- Bounded profiles: use ranges already supported by the native option readers.
+    -- The Pilot learns from local health deltas (a survival proxy), not remote hit
+    -- attribution or evidence that another player was actually baited.
+    local definitions = {
         god = {
-            enabled = false, index = 1, nextChange = 0, lastHP = nil, lastCharacter = nil,
-            windowDamage = 0, samples = {0, 0, 0}, rewards = {0, 0, 0},
+            toggle = 'ragebot_god_mode',
+            keys = { 'ragebot_god_void_depth', 'ragebot_god_void_radius', 'ragebot_god_void_method' },
             profiles = {
-                { ragebot_god_void_depth = 3.5, ragebot_god_void_radius = 38, ragebot_god_void_method = 'drift' },
-                { ragebot_god_void_depth = 4.0, ragebot_god_void_radius = 74, ragebot_god_void_method = 'orbit' },
-                { ragebot_god_void_depth = 4.6, ragebot_god_void_radius = 108, ragebot_god_void_method = 'quantum' },
+                { ragebot_god_void_depth = 3.3, ragebot_god_void_radius = 36, ragebot_god_void_method = 'drift' },
+                { ragebot_god_void_depth = 3.8, ragebot_god_void_radius = 68, ragebot_god_void_method = 'orbit' },
+                { ragebot_god_void_depth = 4.3, ragebot_god_void_radius = 94, ragebot_god_void_method = 'quantum' },
             },
         },
         bait = {
-            enabled = false, index = 1, nextChange = 0, lastHP = nil, lastCharacter = nil,
-            windowDamage = 0, samples = {0, 0, 0}, rewards = {0, 0, 0},
+            toggle = 'ragebot_baiting',
+            keys = { 'ragebot_bait_speed', 'ragebot_bait_distance', 'ragebot_bait_height' },
             profiles = {
-                { ragebot_bait_speed = 76, ragebot_bait_distance = 10, ragebot_bait_height = 0 },
-                { ragebot_bait_speed = 98, ragebot_bait_distance = 14, ragebot_bait_height = 1 },
-                { ragebot_bait_speed = 120, ragebot_bait_distance = 18, ragebot_bait_height = 2 },
+                { ragebot_bait_speed = 72, ragebot_bait_distance = 10, ragebot_bait_height = 0 },
+                { ragebot_bait_speed = 94, ragebot_bait_distance = 14, ragebot_bait_height = 1 },
+                { ragebot_bait_speed = 118, ragebot_bait_distance = 18, ragebot_bait_height = 2 },
             },
         },
     }
 
-    local keys = {
-        god = { 'ragebot_god_void_depth', 'ragebot_god_void_radius', 'ragebot_god_void_method' },
-        bait = { 'ragebot_bait_speed', 'ragebot_bait_distance', 'ragebot_bait_height' },
+    local state = {}
+    for name, def in pairs(definitions) do
+        local n = #def.profiles
+        local counts, rewards = {}, {}
+        for i = 1, n do counts[i], rewards[i] = 0, 0 end
+        state[name] = {
+            enabled = false, character = nil, current = 1, nextDecision = 0,
+            lastHealth = nil, maxHealth = 100, damage = 0,
+            pressure = 0, counts = counts, rewards = rewards,
+            windows = 0, reason = 'idle',
+        }
+    end
+
+    local pilot = {
+        mode = 'Adaptive',
+        god = state.god, bait = state.bait,
+        rageEnabled = false, samples = 0, active = true,
+        lastReason = 'waiting for original toggles',
     }
-    local function clearMode(name)
-        for _, key in ipairs(keys[name]) do tuning[key] = nil end
-    end
-    local function applyMode(name)
-        local state = modes[name]
-        local selected = state.profiles[state.index]
-        for _, key in ipairs(keys[name]) do tuning[key] = selected[key] end
-    end
-    local function updateState(name, enabled, now, hp, char)
-        local mode = modes[name]
-        if not enabled then
-            if mode.enabled then clearMode(name) end
-            mode.enabled, mode.lastHP, mode.lastCharacter = false, nil, nil
-            mode.windowDamage = 0
-            return
-        end
-        if not mode.enabled or mode.lastCharacter ~= char then
-            mode.enabled, mode.lastCharacter, mode.lastHP = true, char, hp
-            mode.index, mode.nextChange, mode.windowDamage = 1, now + 4, 0
-            mode.samples, mode.rewards = {0, 0, 0}, {0, 0, 0}
-            applyMode(name)
-            return
-        end
-        local damage = math.max(0, (mode.lastHP or hp) - hp)
-        mode.windowDamage += damage
-        mode.lastHP = hp
-        if now < mode.nextChange then return end
+    rawset(env, '__UECP_AI', pilot)
 
-        -- Windowed local feedback, not proof that an opponent was fooled.
-        local reward = 0.2 - math.min(1, mode.windowDamage / math.max(1, hp + mode.windowDamage))
-        local previous = mode.index
-        mode.samples[previous] += 1
-        mode.rewards[previous] += reward
-        mode.windowDamage = 0
+    local function clear(name)
+        for _, key in ipairs(definitions[name].keys) do overrides[key] = nil end
+    end
+
+    local function apply(name)
+        local current = state[name].current
+        local def = definitions[name]
+        for _, key in ipairs(def.keys) do
+            overrides[key] = def.profiles[current][key]
+        end
+    end
+
+    local function reset(name, enabled, character, hp, maxHealth, now)
+        local s = state[name]
+        clear(name)
+        s.enabled, s.character = enabled, character
+        s.current, s.nextDecision, s.damage = 1, now + 3.5, 0
+        s.lastHealth, s.maxHealth = hp, math.max(1, maxHealth)
+        s.pressure, s.windows, s.reason = 0, 0, enabled and 'warming up' or 'idle'
+        for i = 1, #s.counts do s.counts[i], s.rewards[i] = 0, 0 end
+        if enabled then apply(name) end
+    end
+
+    -- Per-mode UCB exploration from v1.5, with bounded cooldown and health
+    -- smoothing. Unobserved profiles get tested before exploiting a score.
+    local function selectProfile(name, now)
+        local s = state[name]
+        if now < s.nextDecision then return end
+        local windowDamage = s.damage / s.maxHealth
+        s.damage = 0
+        s.pressure = s.pressure * 0.7 + math.clamp(windowDamage, 0, 1) * 0.3
+        local score = 0.15 - math.min(windowDamage, 1)
+        s.counts[s.current] += 1
+        s.rewards[s.current] = s.rewards[s.current] * 0.85 + score * 0.15
+        s.windows += 1
+
         local total = 0
-        for _, n in ipairs(mode.samples) do total += n end
-        local nextProfile, best = previous, -math.huge
-        for i = 1, #mode.profiles do
-            local tries = mode.samples[i]
-            local estimate = tries == 0 and 1e6 or
-                (mode.rewards[i] / tries + 0.24 * math.sqrt(math.log(total + 1) / tries))
-            if estimate > best then nextProfile, best = i, estimate end
+        for _, count in ipairs(s.counts) do total += count end
+        local choice, best = s.current, -math.huge
+        for i = 1, #s.counts do
+            local n = s.counts[i]
+            local candidate = n == 0 and 2 or
+                (s.rewards[i] / math.max(1, 1 - 0.85 ^ n)
+                    + 0.22 * math.sqrt(math.log(total + 1) / n))
+            if candidate > best then choice, best = i, candidate end
         end
-        mode.index, mode.nextChange = nextProfile, now + 4.5
-        applyMode(name)
+        s.current = choice
+        s.reason = windowDamage > 0 and 'damage observed; profile evaluated'
+            or 'no damage observed; survival proxy only'
+        s.nextDecision = now + (s.pressure > 0.25 and 2.2 or 3.8)
+        apply(name)
     end
 
-    local elapsed = 0
-    local connection = RunService.Heartbeat:Connect(function(dt)
+    local function update(name, shouldRun, character, health, maxHealth, now)
+        local s = state[name]
+        if not shouldRun then
+            if s.enabled then reset(name, false, nil, nil, 100, now) end
+            return
+        end
+        if not s.enabled or s.character ~= character then
+            reset(name, true, character, health, maxHealth, now)
+            return
+        end
+        s.damage += math.max(0, (s.lastHealth or health) - health)
+        s.lastHealth = health
+        s.maxHealth = math.max(1, maxHealth)
+        selectProfile(name, now)
+    end
+
+    local function enabled(toggles, name)
+        local toggle = toggles[name]
+        return toggle ~= nil and toggle.Value == true
+    end
+
+    local connections = {}
+    local function stop()
         if not active then return end
-        elapsed += math.min(dt, 0.2)
-        if elapsed < 0.8 then return end
+        active, pilot.active = false, false
+        for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+        table.clear(connections)
+        for name in pairs(definitions) do clear(name) end
+        if rawget(env, '__UE_AUTO_TUNE') == overrides then rawset(env, '__UE_AUTO_TUNE', nil) end
+        if rawget(env, '__UECP_AI') == pilot then rawset(env, '__UECP_AI', nil) end
+        if rawget(env, '__UECP_UNLOAD') == stop then rawset(env, '__UECP_UNLOAD', nil) end
+        if rawget(env, '__UECP_AI_RESET') then rawset(env, '__UECP_AI_RESET', nil) end
+    end
+    rawset(env, '__UECP_UNLOAD', stop)
+    rawset(env, '__UECP_AI_RESET', function()
+        local now = os.clock()
+        for name in pairs(definitions) do reset(name, false, nil, nil, 100, now) end
+        pilot.lastReason = 'reset'
+    end)
+
+    table.insert(connections, RunService.Heartbeat:Connect(function(dt)
+        if not active then return end
+        elapsed += math.clamp(tonumber(dt) or 0, 0, 0.2)
+        if elapsed < 0.5 then return end
         elapsed = 0
+
         local toggles = rawget(env, 'Toggles')
-        if type(toggles) ~= 'table' or not lp then return end
-        local character = lp.Character
+        if type(toggles) ~= 'table' or not localPlayer then return end
+        local character = localPlayer.Character
         local humanoid = character and character:FindFirstChildOfClass('Humanoid')
         local alive = humanoid ~= nil and humanoid.Health > 0
         local hp = alive and humanoid.Health or 0
-        local godOn = alive and toggles.ragebot_god_mode and toggles.ragebot_god_mode.Value == true
-        local baitOn = alive and toggles.ragebot_baiting and toggles.ragebot_baiting.Value == true
-        local flyOn = toggles.movement_fly and toggles.movement_fly.Value == true
-        -- Fly owns movement and the native camera proxy; avoid competing void tuning.
-        updateState('god', godOn and not flyOn, os.clock(), hp, character)
-        updateState('bait', baitOn, os.clock(), hp, character)
-    end)
-    local childConnection = lp and lp.CharacterRemoving:Connect(function()
-        for name in pairs(modes) do
-            clearMode(name)
-            modes[name].enabled = false
-            modes[name].lastCharacter = nil
-        end
-    end)
-    env.__UECP_UNLOAD = function()
-        active = false
-        connection:Disconnect()
-        if childConnection then childConnection:Disconnect() end
-        clearMode('god')
-        clearMode('bait')
-        if rawget(env, '__UE_AUTO_TUNE') == tuning then
-            rawset(env, '__UE_AUTO_TUNE', nil)
-        end
-        rawset(env, '__UECP_UNLOAD', nil)
+        local maxHealth = alive and humanoid.MaxHealth or 100
+        local now = os.clock()
+        local fly = enabled(toggles, 'movement_fly')
+
+        pilot.rageEnabled = alive and enabled(toggles, 'ragebot_enabled') or false
+        -- Fly keeps full ownership of movement and the original camera proxy.
+        update('god', alive and not fly and enabled(toggles, 'ragebot_god_mode'), character, hp, maxHealth, now)
+        update('bait', alive and not fly and enabled(toggles, 'ragebot_baiting'), character, hp, maxHealth, now)
+        pilot.samples += 1
+        pilot.lastReason = fly and 'paused: fly owns movement'
+            or (state.god.enabled or state.bait.enabled) and 'adaptive profile active'
+            or 'waiting for movement toggle'
+    end))
+
+    if localPlayer then
+        table.insert(connections, localPlayer.CharacterRemoving:Connect(function()
+            local now = os.clock()
+            for name in pairs(definitions) do reset(name, false, nil, nil, 100, now) end
+        end))
     end
-    local lib = rawget(env, 'Library')
-    if type(lib) == 'table' and typeof(lib.ScreenGui) == 'Instance' then
-        lib.ScreenGui.Destroying:Connect(function()
-            if active then env.__UECP_UNLOAD() end
-        end)
+    local library = rawget(env, 'Library')
+    if type(library) == 'table' and typeof(library.ScreenGui) == 'Instance' then
+        table.insert(connections, library.ScreenGui.Destroying:Connect(stop))
     end
 end
 
