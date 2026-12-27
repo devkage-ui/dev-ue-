@@ -297,7 +297,11 @@ local function newBaitOptimizer()
             scores, counts = {0, 0, 0}, {0, 0, 0}
             resetWindow()
         end
-        if target ~= enemy then target = enemy resetWindow() end
+        if target ~= enemy then
+            target, index = enemy, 1
+            scores, counts = {0, 0, 0}, {0, 0, 0}
+            resetWindow()
+        end
         if not exposed or not enemy or currentHealth <= 0 then
             resetWindow()
             return profiles[1]
@@ -307,7 +311,8 @@ local function newBaitOptimizer()
         if health then damage = damage + math.max(0, health - currentHealth) end
         health, lastAt = currentHealth, now
         elapsed = elapsed + dt
-        if elapsed >= 3 then
+        local hitWindow = damage > 0 and elapsed >= 0.35
+        if hitWindow or elapsed >= 1.5 then
             local reward = 1 - math.min(1, damage / math.max(1, maxHealth))
             for i = 1, #profiles do counts[i] = counts[i] * 0.96 end
             scores[index] = scores[index] * 0.7 + reward * 0.3
@@ -316,7 +321,9 @@ local function newBaitOptimizer()
             local best, bestScore = index, -math.huge
             for i = 1, #profiles do
                 local estimate = scores[i] + 0.25 * math.sqrt(math.log(total + 1) / (counts[i] + 0.1))
-                if estimate > bestScore then best, bestScore = i, estimate end
+                if (not hitWindow or i ~= index) and estimate > bestScore then
+                    best, bestScore = i, estimate
+                end
             end
             index = best
             resetWindow()
@@ -494155,6 +494162,7 @@ local function startGodModeController()
     local active, root = false, nil
     local stickyVoidCFrame, stickyAxis = nil, nil
     local stickyDistance, stickySign = 1048576, 1
+    local stickyNextChange, stickyLastChange, stickyHealth = 0, 0, nil
     local pendingRestore = nil
     local bridgePublishing = false
     local activeBridge = nil
@@ -494244,6 +494252,7 @@ local function startGodModeController()
         stickyAxis = rng:NextInteger(0, 1) == 0 and 1 or 3
         local sign = rng:NextInteger(0, 1) == 0 and -1 or 1
         stickyDistance, stickySign = 1048576, sign
+        stickyNextChange, stickyLastChange, stickyHealth = 0, 0, nil
         local far = 1048576 * sign
         local position = stickyAxis == 1
             and Vector3.new(far, p.Y, p.Z)
@@ -494303,6 +494312,16 @@ local function startGodModeController()
                 resetSticky(root)
             end
             if not stickyVoidCFrame then resetSticky(root) end
+            local now = os.clock()
+            local hit = stickyHealth and humanoid.Health < stickyHealth
+            stickyHealth = humanoid.Health
+            -- Use timed position changes, with a bounded reaction to observed health loss.
+            if now >= stickyNextChange or hit and now - stickyLastChange >= 0.12 then
+                stickyAxis = stickyAxis == 1 and 3 or 1
+                stickySign = rng:NextInteger(0, 1) == 0 and -1 or 1
+                stickyLastChange = now
+                stickyNextChange = now + rng:NextNumber(0.18, 0.42)
+            end
             stickyDistance = math.min(4194304, stickyDistance + 65536 * math.clamp(deltaTime or 0, 0, 0.05))
             local position = root.Position
             local far = stickyDistance * stickySign
