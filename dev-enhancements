@@ -494154,6 +494154,7 @@ local function startGodModeController()
     local player = game:GetService('Players').LocalPlayer
     local active, root = false, nil
     local stickyVoidCFrame, stickyAxis = nil, nil
+    local stickyDistance, stickySign = 1048576, 1
     local pendingRestore = nil
     local bridgePublishing = false
     local activeBridge = nil
@@ -494222,12 +494223,15 @@ local function startGodModeController()
         local saved = pendingRestore
         pendingRestore = nil
         if not saved or not saved.root or not saved.root.Parent then return end
+        -- Preserve a teleport or correction made after the temporary transform.
+        if saved.applied and saved.root.CFrame ~= saved.applied then return end
         pcall(function()
             saved.root.CFrame = saved.cframe
             saved.root.AssemblyLinearVelocity = saved.linearVelocity
             saved.root.AssemblyAngularVelocity = saved.angularVelocity
         end)
     end
+    env.__YUREI_GOD_RESTORE_LOCAL = restore
     local function resetSticky(current)
         stickyVoidCFrame = nil
         stickyAxis = nil
@@ -494239,6 +494243,7 @@ local function startGodModeController()
         local p = base.Position
         stickyAxis = rng:NextInteger(0, 1) == 0 and 1 or 3
         local sign = rng:NextInteger(0, 1) == 0 and -1 or 1
+        stickyDistance, stickySign = 1048576, sign
         local far = 1048576 * sign
         local position = stickyAxis == 1
             and Vector3.new(far, p.Y, p.Z)
@@ -494277,7 +494282,7 @@ local function startGodModeController()
         rs:BindToRenderStep(renderName, Enum.RenderPriority.Camera.Value - 2, restore)
         -- Restore before physics even when the render callback is skipped.
         preSimulation = rs.PreSimulation:Connect(restore)
-        heartbeat = rs.Heartbeat:Connect(function()
+        heartbeat = rs.Heartbeat:Connect(function(deltaTime)
             if not active then return end
             -- RenderStep can be skipped while unfocused. Never let an old remote
             -- transform become the next local snapshot.
@@ -494298,9 +494303,15 @@ local function startGodModeController()
                 resetSticky(root)
             end
             if not stickyVoidCFrame then resetSticky(root) end
+            stickyDistance = math.min(4194304, stickyDistance + 65536 * math.clamp(deltaTime or 0, 0, 0.05))
+            local position = root.Position
+            local far = stickyDistance * stickySign
+            local remotePosition = stickyAxis == 1
+                and Vector3.new(far, position.Y, position.Z)
+                or Vector3.new(position.X, position.Y, far)
+            stickyVoidCFrame = CFrame.new(remotePosition) * root.CFrame.Rotation
 
-            -- Preferred path: the background owner publishes the same immutable
-            -- cell continuously and the real root is never moved.
+            -- Advance the remote position once per physics frame with a finite precision bound.
             local bridge = resolveBridge()
             if activeBridge and activeBridge ~= bridge then clearBridge() end
             if bridge then
@@ -494311,13 +494322,12 @@ local function startGodModeController()
                     bridgePublishing = true
                     activeBridge = bridge
                     env.__YUREI_GOD_NATIVE_BRIDGE = true
+                    control.hideResultReason = nil
                     recordIndicatorResult('hideResult', true)
                     return
                 end
             end
 
-            -- Bridge unavailable: preserve CFrame and both velocities, publish the
-            -- exact same sticky cell for this frame, then restore before camera work.
             if bridgePublishing then clearBridge() end
             env.__YUREI_GOD_NATIVE_BRIDGE = false
             pendingRestore = {
@@ -494328,9 +494338,13 @@ local function startGodModeController()
             }
             local wrote = pcall(function()
                 root.CFrame = stickyVoidCFrame
+                pendingRestore.applied = root.CFrame
                 root.AssemblyLinearVelocity = Vector3.zero
                 root.AssemblyAngularVelocity = Vector3.zero
             end)
+            if not wrote then restore() end
+            control.hideResultReason = nil
+            if not wrote then control.hideResultReason = 'position update failed' end
             recordIndicatorResult('hideResult', wrote)
         end)
     end
@@ -494340,6 +494354,7 @@ local function startGodModeController()
             stop()
             restoreConflicts()
             env.__YUREI_GOD_SET = nil
+            env.__YUREI_GOD_RESTORE_LOCAL = nil
             env.__YUREI_GOD_NATIVE_ACTIVE = nil
             env.__YUREI_GOD_NATIVE_BRIDGE = nil
         end)
@@ -494347,6 +494362,111 @@ local function startGodModeController()
 end
 
 -- Initialize the controller before the VM constructs the native toggle.
+do
+    local env = getgenv and getgenv() or _G
+    local existing = rawget(env, '__UE_RAGEBOT_BACKGROUND_BRIDGE')
+    if existing and existing.localController then existing.destroy() existing = nil end
+    if not existing then
+        local run = game:GetService('RunService')
+        local player = game:GetService('Players').LocalPlayer
+        local owners, snapshot = {}, nil
+        local closed, sequence = false, 0
+        local bridge = {localController = true}
+        local renderName = 'DevKageBackgroundPosition'
+        local function restoreLocal()
+            local saved = snapshot
+            snapshot = nil
+            if saved and saved.root.Parent and saved.root.CFrame == saved.applied then
+                saved.root.CFrame = saved.cframe
+                saved.root.AssemblyLinearVelocity = saved.linear
+                saved.root.AssemblyAngularVelocity = saved.angular
+            end
+        end
+        local function selectOwner()
+            local now, selected = os.clock(), nil
+            for owner, entry in pairs(owners) do
+                if now - entry.updated > 0.35 or entry.character ~= player.Character then
+                    owners[owner] = nil
+                elseif not selected or entry.priority > selected.priority
+                    or entry.priority == selected.priority and entry.sequence > selected.sequence then
+                    selected = entry
+                end
+            end
+            return selected
+        end
+        function bridge.clear_background(owner)
+            owners[owner] = nil
+            restoreLocal()
+        end
+        function bridge.set_background(owner, cframe, priority)
+            if closed or type(owner) ~= 'string' then return false end
+            if cframe == nil then bridge.clear_background(owner) return true end
+            if typeof(cframe) ~= 'CFrame' then return false end
+            for _, value in ipairs({cframe:GetComponents()}) do
+                if value ~= value or math.abs(value) == math.huge then return false end
+            end
+            local character = player.Character
+            local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+            if not humanoid or humanoid.Health <= 0 then return false end
+            sequence = sequence + 1
+            owners[owner] = {cframe=cframe, priority=tonumber(priority) or 0,
+                updated=os.clock(), sequence=sequence, character=character}
+            if snapshot then
+                local selected = selectOwner()
+                if selected and snapshot.root.Parent == character then
+                    snapshot.root.CFrame = selected.cframe
+                    snapshot.applied = snapshot.root.CFrame
+                end
+            end
+            return true
+        end
+        function bridge.get_client()
+            if snapshot then return snapshot.cframe end
+            local character = player.Character
+            local root = character and character:FindFirstChild('HumanoidRootPart')
+            return root and root.CFrame
+        end
+        bridge.restore_local = restoreLocal
+        run:BindToRenderStep(renderName, Enum.RenderPriority.First.Value, restoreLocal)
+        local pre = run.PreSimulation:Connect(restoreLocal)
+        local queued = false
+        local heartbeat = run.Heartbeat:Connect(function()
+            if closed or queued then return end
+            queued = true
+            task.defer(function()
+            queued = false
+            restoreLocal()
+            if closed then return end
+            local selected = selectOwner()
+            if not selected then return end
+            local character = player.Character
+            local root = character and character:FindFirstChild('HumanoidRootPart')
+            local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+            if not root or not humanoid or humanoid.Health <= 0 then return end
+            snapshot = {root=root, cframe=root.CFrame, linear=root.AssemblyLinearVelocity,
+                angular=root.AssemblyAngularVelocity}
+            root.CFrame = selected.cframe
+            snapshot.applied = root.CFrame
+            end)
+        end)
+        local removing = player.CharacterRemoving:Connect(function()
+            restoreLocal()
+            table.clear(owners)
+        end)
+        function bridge.destroy()
+            if closed then return end
+            closed = true
+            restoreLocal()
+            table.clear(owners)
+            pre:Disconnect()
+            heartbeat:Disconnect()
+            removing:Disconnect()
+            run:UnbindFromRenderStep(renderName)
+            if env.__UE_RAGEBOT_BACKGROUND_BRIDGE == bridge then env.__UE_RAGEBOT_BACKGROUND_BRIDGE = nil end
+        end
+        env.__UE_RAGEBOT_BACKGROUND_BRIDGE = bridge
+    end
+end
 startGodModeController()
 -- Fire Rate native-slider replacement (prototype).
 -- Keeps the existing Options.exploits_firerate slider and its original row intact.
@@ -494806,20 +494926,8 @@ local function __yokai_install_native_firerate()
         end)
     end)
 
-    local player = game:GetService('Players').LocalPlayer
-    if player then
-        meleeConnections[#meleeConnections + 1] = player.CharacterAdded:Connect(function(character)
-            meleeConnections[#meleeConnections + 1] = character.DescendantAdded:Connect(function()
-                task.defer(applyCharacterHitboxes, lastMeleeMultiplier)
-            end)
-            task.defer(applyCharacterHitboxes, lastMeleeMultiplier)
-        end)
-        if player.Character then
-            meleeConnections[#meleeConnections + 1] = player.Character.DescendantAdded:Connect(function()
-                task.defer(applyCharacterHitboxes, lastMeleeMultiplier)
-            end)
-        end
-    end
+    -- The existing 0.2-second refresh discovers new parts. Avoid queuing a full
+    -- character scan for every part and attachment inserted during a match spawn.
 
     local library = rawget(sharedEnv, 'Library')
     if type(library) == 'table' and typeof(library.ScreenGui) == 'Instance' then
@@ -495023,9 +495131,16 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                     end
                     local function setBackgroundServer(owner, cframe, priority)
                         local desyncApi = resolveDesyncApi()
-                        if not desyncApi then return false end
+                        if not desyncApi then
+                            if owner == 'baiting' then control.baitResultReason = 'position publisher unavailable' end
+                            return false
+                        end
                         local ok, result = pcall(desyncApi.set_background,
                             backgroundOwnerPrefix .. owner, cframe, priority)
+                        if owner == 'baiting' then
+                            control.baitResultReason = not ok and 'position publisher error'
+                                or result == false and 'publisher rejected position' or nil
+                        end
                         return ok and result ~= false
                     end
                     local function clearBackgroundServer(owner)
@@ -495042,6 +495157,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         end
                     end
                     onCleanup(clearAllBackgroundServers)
+                    onCleanup(function()
+                        local bridge = rawget(genv, '__UE_RAGEBOT_BACKGROUND_BRIDGE')
+                        if bridge and bridge.localController then bridge.destroy() end
+                    end)
 
                     local prevTeardown = genv.__UE_ADDON_TEARDOWN
                     if type(prevTeardown) == 'function' then pcall(prevTeardown) end
@@ -496903,13 +497022,18 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             if not hum or not baiting or godMode then
                                 optimizeBait(os.clock(), nil, nil, 0, 1, false)
                             end
-                            if not hum then
+                            if not hum or not root or hum.Health <= 0 then
                                 movementBridgePublishing = false
                                 godFloorCache = nil
                                 clearBackgroundServer('god-mode')
                                 clearBackgroundServer('underground')
                                 clearBackgroundServer('baiting')
                                 baitRoot, baitAnchorCFrame = nil, nil
+                                baitDecoyPos, baitDecoyLastAt = nil, 0
+                                baitDecoyVelocity = Vector3.zero
+                                baitSafeCFrame, baitSafeLinearVelocity, baitSafeAngularVelocity = nil, nil, nil
+                                resetBaitChase()
+                                resetGodModeCycle()
                                 undergroundVirtualCFrame = nil
                                 undergroundCharacter = nil
                                 setUndergroundCameraActive(false)
@@ -497078,12 +497202,18 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                                 baitDecoyVelocity = baitDecoyVelocity.Unit * speed
                                             end
                                             local move = baitDecoyVelocity * dt
-                                            baitDecoyPos = baitDecoyPos + (
-                                                move.Magnitude >= toGo.Magnitude and toGo or move
-                                            )
+                                            if move:Dot(toGo) >= toGo:Dot(toGo) then
+                                                baitDecoyPos = baitPosition
+                                                baitDecoyVelocity = Vector3.zero
+                                            else
+                                                baitDecoyPos = baitDecoyPos + move
+                                            end
                                         end
                                     end
                                     baitPosition = clampBaitPositionToMap(baitDecoyPos, predictedPosition)
+                                    if (baitPosition - baitDecoyPos).Magnitude > 0.01 then
+                                        baitDecoyVelocity = Vector3.zero
+                                    end
                                     baitDecoyPos = baitPosition
                                 end
                                 local killHeight = serverKillPlane()
@@ -497095,6 +497225,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 -- void, or off the map), publish nothing this frame instead of guessing.
                                 local baitFloor = sampleUndergroundGround(baitPosition, 96)
                                 if not isFiniteNumber(baitFloor) then
+                                    control.baitResultReason = 'no floor at decoy position'
                                     clearBackgroundServer('baiting')
                                     movementBridgePublishing = false
                                     return false
@@ -497103,6 +497234,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     and math.max(baitFloor - 3, killHeight + 96) or baitFloor - 3
                                 local maximumY = baitFloor + 40
                                 if minimumY > maximumY then
+                                    control.baitResultReason = 'no valid decoy height'
                                     clearBackgroundServer('baiting')
                                     baitDecoyPos = nil
                                     baitDecoyVelocity = Vector3.zero
@@ -497392,6 +497524,11 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     end
                                     syncMovementVoidProtection(true)
                                     refreshMovementVoidProtection()
+                                    -- Floor checks must inspect the local body, not the temporary void transform.
+                                    local restoreLocal = rawget(genv, '__YUREI_GOD_RESTORE_LOCAL')
+                                    if type(restoreLocal) == 'function' then restoreLocal() end
+                                    local positionBridge = rawget(genv, '__UE_RAGEBOT_BACKGROUND_BRIDGE')
+                                    if positionBridge and positionBridge.localController then positionBridge.restore_local() end
                                     local _, root = getParts()
                                     local godOn, undergroundOn, baitingOn = movementToggleState()
                                     local intentionalUnderground = undergroundOn and not godOn and not baitingOn
@@ -497501,7 +497638,17 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                             return
                                         end
                                         control.baitIndicatorPlayer = nil
+                                        control.baitResultReason = nil
                                         local stepOk, published = pcall(step, activeGod, activeUnderground, activeBaiting, deltaTime)
+                                        if not stepOk then
+                                            control.baitResultReason = 'movement update error'
+                                            clearBackgroundServer('god-mode')
+                                            clearBackgroundServer('underground')
+                                            clearBackgroundServer('baiting')
+                                            godFloorCache = nil
+                                            baitDecoyPos, baitDecoyLastAt = nil, 0
+                                            baitDecoyVelocity = Vector3.zero
+                                        end
                                         if activeBaiting and not activeGod then
                                             local target = control.baitIndicatorPlayer
                                             control.baitResultCharacter = target and target.Character
@@ -497541,6 +497688,15 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
 
                         local characterAddedConnection = localPlayer.CharacterAdded:Connect(function(character)
                             lastClientState = nil
+                            clearBackgroundServer('god-mode')
+                            clearBackgroundServer('underground')
+                            clearBackgroundServer('baiting')
+                            baitDecoyPos, baitDecoyLastAt = nil, 0
+                            baitDecoyVelocity = Vector3.zero
+                            baitSafeCFrame, baitSafeLinearVelocity, baitSafeAngularVelocity = nil, nil, nil
+                            godVoidState.nextAt, godVoidState.lastAt = 0, 0
+                            godVoidState.x, godVoidState.z = 0, 0
+                            resetGodModeCycle()
                             godFloorCache = nil
                             movementBridgePublishing = false
                             genv.__UE_MOVEMENT_BRIDGE_PUBLISHING = false
@@ -497558,22 +497714,8 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 if not godModeAlive or not root or localPlayer.Character ~= character then
                                     return
                                 end
-                                local godNow, _, baitNow = movementToggleState()
-                                if baitNow then
-                                    local base = root.CFrame
-                                    local decoy = CFrame.new(
-                                        base.Position.X + 24,
-                                        base.Position.Y,
-                                        base.Position.Z
-                                    ) * base.Rotation
-                                    movementBridgePublishing = setBackgroundServer('baiting', decoy, 130) == true
-                                elseif godNow and isGodModeVoidPhase(true) then
-                                    -- Never spawn the actual local root below the map.
-                                    movementBridgePublishing = setBackgroundServer('god-mode', root.CFrame, 120) == true
-                                else
-                                    clearBackgroundServer('god-mode')
-                                    movementBridgePublishing = false
-                                end
+                                -- The simulation worker selects the active owner and validates its first position.
+                                movementBridgePublishing = false
                                 syncCharacterVisibility()
                                 updateGodModeWorker()
                             end)
@@ -501529,6 +501671,7 @@ task.spawn(function()
         return table.concat(result)
     end
     local function changedText(original)
+        if not state.localEnabled and not state.otherEnabled then return original end
         local replacements = {}
         for _, p in ipairs(players:GetPlayers()) do
             local replacement = p == player and state.localEnabled and state.localName
@@ -501539,6 +501682,11 @@ task.spawn(function()
             end
         end
         table.sort(replacements, function(a,b) return #a[1] > #b[1] end)
+        local containsName = false
+        for _, pair in ipairs(replacements) do
+            if original:find(pair[1], 1, true) then containsName = true break end
+        end
+        if not containsName then return original end
         -- Replace all names in a single pass so a replacement cannot be reprocessed.
         local out, i = {}, 1
         while i <= #original do
@@ -502098,6 +502246,15 @@ task.spawn(function()
     pcall(function() hookAvatar(game:GetService('CoreGui')) end)
     local function hookRank(root)
         if not root then return end
+        local refreshQueued = false
+        local function queueRankRefresh()
+            if refreshQueued or not alive then return end
+            refreshQueued = true
+            task.delay(0.1, function()
+                refreshQueued = false
+                if alive and rankEnabled and root.Parent then refreshRank() end
+            end)
+        end
         connections[#connections + 1] = root.DescendantAdded:Connect(function(object)
             if object:IsA('TextLabel') and (object.Name == 'LeftRank' or object.Name == 'RightRank') then
                 connections[#connections + 1] = object:GetPropertyChangedSignal('Text'):Connect(function() applyRank(object) end)
@@ -502106,7 +502263,7 @@ task.spawn(function()
             if (object:IsA('ImageLabel') or object:IsA('ImageButton')) and object.Name == 'Icon' then
                 connections[#connections + 1] = object:GetPropertyChangedSignal('Image'):Connect(function() applyRankIcon(object) end)
             end
-            if rankEnabled then task.defer(refreshRank) end
+            if rankEnabled then queueRankRefresh() end
         end)
         for _, object in ipairs(root:GetDescendants()) do
             if object:IsA('TextLabel') and (object.Name == 'LeftRank' or object.Name == 'RightRank') then
@@ -502578,9 +502735,9 @@ do
             local status
             if active and parts.status and stamp and os.clock() - stamp <= 0.5 then
                 if not control[key] then
-                    status = row[4] .. ' unsuccessful'
+                    status = control[key .. 'Reason'] or row[4] .. ' unsuccessful'
                 elseif hasPlayer(row[4]) then
-                    status = row[4] .. ' successful'
+                    status = 'decoy published'
                 end
             end
             local title = row[3]
@@ -502659,8 +502816,9 @@ do
 
     local function enemy(player)
         if not player or player == localPlayer then return false end
-        if localPlayer.Team and player.Team then return localPlayer.Team ~= player.Team end
-        if localPlayer.TeamColor and player.TeamColor then return localPlayer.TeamColor ~= player.TeamColor end
+        if not localPlayer.Neutral and not player.Neutral and localPlayer.Team and player.Team then
+            return localPlayer.Team ~= player.Team
+        end
         return true
     end
 
@@ -502681,10 +502839,13 @@ do
         local requestedPart = optionValue('targeting_part')
         local part = type(requestedPart) == 'string' and character:FindFirstChild(requestedPart)
             or character:FindFirstChild('Head') or character:FindFirstChild('UpperTorso') or root
+        if not part:IsA('BasePart') then part = root end
         local distance = (part.Position - origin).Magnitude
-        if distance > maxDistance then return nil end
+        if distance ~= distance or distance > maxDistance then return nil end
         if visibleOnly and not visible(origin, part.Position, character) then return nil end
         local velocity = part.AssemblyLinearVelocity
+        if velocity.X ~= velocity.X or velocity.Y ~= velocity.Y or velocity.Z ~= velocity.Z
+            or velocity.Magnitude == math.huge then velocity = Vector3.zero end
         if velocity.Magnitude > 500 then velocity = velocity.Unit * 500 end
         -- Lead the hit point without trusting the target's replicated velocity forever.
         local lead = math.clamp(0.045 + distance / 3200, 0.045, 0.18)
@@ -502694,7 +502855,10 @@ do
         local viewport = camera.ViewportSize
         local centerDistance = (Vector2.new(screen.X, screen.Y) - viewport * 0.5).Magnitude
         local score = distance + centerDistance * 0.35
-        if isPriorityTarget(player) then score -= math.min(distance * 0.35, 90) end
+        local toggles = rawget(env, 'Toggles') or {}
+        if toggles.ragebot_priority and toggles.ragebot_priority.Value and isPriorityTarget(player) then
+            score -= math.min(distance * 0.35, 90)
+        end
         return {
             player = player,
             part = part,
@@ -502727,26 +502891,23 @@ do
         end
         local camera = workspace.CurrentCamera
         local maxDistance = optionNumber('targeting_maxdistance', 250, 1, 2000)
+        local distanceToggle = rawget(env, 'Toggles').targeting_limitdistance
+        if distanceToggle and distanceToggle.Value == false then maxDistance = math.huge end
         local visibleOnly = not (rawget(env, 'Toggles').targeting_visibleonly
             and env.Toggles.targeting_visibleonly.Value == false)
-        local best
+        local best, locked
         for _, player in ipairs(players:GetPlayers()) do
             local item = candidate(player, camera, root.Position, maxDistance, visibleOnly)
+            if player == lockedPlayer then locked = item end
             if item and (not best or item.score < best.score) then best = item end
         end
 
-        local locked = lockedPlayer and candidate(lockedPlayer, camera, root.Position, maxDistance * 1.25, visibleOnly)
         local now = os.clock()
-        if not locked and lockedSnapshot and now - lockedAt < 0.18 then
-            local snapshotCharacter = aliveRoot(lockedSnapshot.player)
-            if snapshotCharacter then locked = lockedSnapshot end
-        end
         if locked and (not best or locked.score <= best.score * 1.30 or now - lockedAt < 0.20) then
             best = locked
-        elseif best and (not lockedPlayer or best.player ~= lockedPlayer or best.score < (lockedScore or math.huge) * 0.88) then
-            lockedPlayer, lockedAt = best.player, now
         end
         if best then
+            if best.player ~= lockedPlayer then lockedAt = now end
             lockedPlayer, lockedScore = best.player, best.score
             lockedSnapshot = best
             env.__UE_RAGEBOT_STABLE_TARGET = best.player
@@ -502755,6 +502916,7 @@ do
             env.__UE_RAGEBOT_STABLE_TARGET_POSITION = best.position
             env.__UE_RAGEBOT_STABLE_TARGET_VELOCITY = best.velocity
         else
+            lockedPlayer, lockedScore, lockedSnapshot = nil, nil, nil
             env.__UE_RAGEBOT_STABLE_TARGET = nil
             env.__UE_RAGEBOT_STABLE_TARGET_PART = nil
             env.__UE_RAGEBOT_STABLE_TARGET_CFRAME = nil
@@ -502763,8 +502925,21 @@ do
         end
     end
 
+    local lastTargetError
     connection = runService.Heartbeat:Connect(function()
-        pcall(update)
+        local ok, err = pcall(update)
+        if not ok then
+            lockedPlayer, lockedScore, lockedSnapshot = nil, nil, nil
+            env.__UE_RAGEBOT_STABLE_TARGET = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_PART = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_CFRAME = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_POSITION = nil
+            env.__UE_RAGEBOT_STABLE_TARGET_VELOCITY = nil
+            if err ~= lastTargetError then
+                lastTargetError = err
+                warn('[Ragebot targeting] ' .. tostring(err))
+            end
+        end
     end)
     env.__UE_RAGEBOT_STABILITY_TEARDOWN = function()
         if connection then connection:Disconnect(); connection = nil end
