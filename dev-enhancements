@@ -502986,17 +502986,13 @@ end
 
 
 
--- UE Combat+ v1.1: optional, no extra global namecall hook.
+-- UE Combat+ v1.4 integration: reuse existing controls, no startup hooks.
 do
--- ============================================================
--- UE Combat+ v1.1 reference integration (no startup global hook)
--- Add-on isolated from native UI; load after main script.
--- WARNING: visual client positioning does not guarantee server immunity.
--- ============================================================
 --!nocheck
 -- ============================================================
---  UE Combat+  v1.1  (kick fix)
+--  UE Combat+  v1.4
 --  Add-on for dev-enhancements. Load AFTER the main script.
+--  Void model, hitbox break, and shot hooks adapted from LuaX.
 -- ============================================================
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -503012,8 +503008,13 @@ local S = {
     assist = false, predict = 0.55, hitChance = 92, spread = 0.35, fov = 140,
     mode = "Threat", sticky = true, stickiness = 55, wallCheck = true,
     avoidDeflect = true, avoidShield = true,
-    god = false, godDepth = 5.5, godAuto = true, godHide = true,
-    bait = false, baitMode = "Adaptive", aggression = 1.0,
+    counterNebula = true, hitbox = "Auto", leadCap = 3.5, meleeGate = true,
+    god = false, godDepth = 16, godOsc = 3.5, cellJitter = 1.2, camSync = true,
+    chaosAmp = 0, chaosVert = 0, chaosInterval = 0.15,
+    spin = 0, spinX = false, spinZ = false,
+    fakeVel = "Zero", fakeVelMag = 2e5,
+    godAuto = true, godHide = true, duration = 0,
+    bait = false, baitMode = "Adaptive", aggression = 1.0, hold = 9, jumpBait = false,
     indGod = true, indBait = true,
 }
 
@@ -503035,6 +503036,12 @@ end
 local conns = {}
 local function track(c) table.insert(conns, c) return c end
 
+local function randUnit()
+    local v = Vector3.new(math.random() * 2 - 1, math.random() * 2 - 1, math.random() * 2 - 1)
+    if v.Magnitude < 1e-3 then return Vector3.new(1, 0, 0) end
+    return v.Unit
+end
+
 local function rayFilter(extra)
     local rp = RaycastParams.new()
     rp.FilterType = Enum.RaycastFilterType.Exclude
@@ -503046,18 +503053,30 @@ local function rayFilter(extra)
     return rp
 end
 
-local function floorYAt(pos)
-    local hit = workspace:Raycast(pos + Vector3.new(0, 4, 0), Vector3.new(0, -60, 0), rayFilter())
+local function visible(from, to, targetChar)
+    return workspace:Raycast(from, to - from, rayFilter(targetChar)) == nil
+end
+
+local function floorYAt(pos, len)
+    len = len or 60
+    local hit = workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -len, 0), rayFilter())
     return hit and hit.Position.Y or nil
 end
 
--- bait direction must exist before godStep reads it
 local baitDir = nil
 
+
+local shotAt = {} -- No global tool/remote hooks; animation-only swing detection.
+
 -- ==================================================================
---  GOD MODE  (cell below the floor, camera lifted to surface)
+--  GOD MODE / VOID
 -- ==================================================================
-local god = { cf = nil, parts = {}, floorY = nil, lastRecal = 0, bound = false, surf = nil, nextHide = 0 }
+local god = {
+    cf = nil, parts = {}, floorY = nil, lastRecal = 0, bound = false,
+    surf = nil, nextHide = 0, lift = Vector3.zero, off = Vector3.zero,
+    reanchor = 0, velFlip = 0, velSpike = false, spinX = 0, spinY = 0, spinZ = 0,
+    started = 0, killTarget = nil, nextShoot = 0, nextExpand = 0,
+}
 
 local function godCapture()
     god.parts = {}
@@ -503086,7 +503105,7 @@ local function godRestoreParts()
     god.parts = {}
 end
 
-local function godDisable()
+local function godDisable(skipRelocate)
     if not S.god then return end
     S.god = false
     if god.bound then
@@ -503095,33 +503114,36 @@ local function godDisable()
     end
     godRestoreParts()
     local r = rootPart()
-    if r and god.surf then
+    if r and god.surf and not skipRelocate then
         pcall(function()
             r.AssemblyLinearVelocity = Vector3.zero
-            r.CFrame = CFrame.new(god.surf, god.surf + (god.cf and god.cf.LookVector or Vector3.new(0, 0, -1)))
+            r.CFrame = CFrame.new(god.surf, god.surf + Vector3.new(0, 0, -1))
         end)
     end
     god.cf, god.surf, god.floorY = nil, nil, nil
+    god.off, god.lift, god.killTarget = Vector3.zero, Vector3.zero, nil
 end
 
 local function godEnable()
     if S.god then return end
-    local nativeToggle = rawget(env, "Toggles")
-    if type(nativeToggle) == "table" and nativeToggle.ragebot_god_mode
-        and nativeToggle.ragebot_god_mode.Value then return end
+    local toggles = rawget(env, "Toggles")
+    if type(toggles) == "table" and toggles.ragebot_god_mode
+        and toggles.ragebot_god_mode.Value then return end
     local r = rootPart()
     if not (r and humanoid()) then return end
     S.god = true
     god.cf = r.CFrame
-    god.floorY = floorYAt(r.Position)
+    god.floorY = floorYAt(r.Position, 120)
     god.lastRecal = os.clock()
+    god.started = os.clock()
+    god.lift = Vector3.new(0, S.godDepth, 0)
     godCapture()
     if not god.bound then
         god.bound = true
         RunService:BindToRenderStep("UECP_Cam", 201, function()
-            if not S.god then return end
+            if not S.god or not S.camSync then return end
             local c = workspace.CurrentCamera
-            if c then c.CFrame = c.CFrame + Vector3.new(0, S.godDepth, 0) end
+            if c then c.CFrame = c.CFrame + god.lift end
         end)
     end
 end
@@ -503133,43 +503155,71 @@ local function godStep(dt)
     local r, h = rootPart(), humanoid()
     if not (r and h and h.Health > 0) then return end
 
+    local now = os.clock()
+    if S.duration > 0 and now - god.started > S.duration then
+        godDisable()
+        return
+    end
+
     local c = workspace.CurrentCamera
     local look = c and c.CFrame.LookVector or Vector3.new(0, 0, -1)
-    local rot = CFrame.Angles(0, math.atan2(-look.X, -look.Z), 0)
-    if not god.cf then god.cf = CFrame.new(r.Position) * rot end
+    local yaw = math.atan2(-look.X, -look.Z)
+
+    god.spinX = (god.spinX + (S.spinX and S.spin * dt or 0)) % 360
+    god.spinY = (god.spinY + S.spin * dt) % 360
+    god.spinZ = (god.spinZ + (S.spinZ and S.spin * dt or 0)) % 360
+    local rot = CFrame.Angles(math.rad(god.spinX), yaw + math.rad(god.spinY), math.rad(god.spinZ))
+
+    if not god.cf then god.cf = CFrame.new(r.Position) end
 
     local move = (baitDir and baitDir.Magnitude > 0) and baitDir or h.MoveDirection
     if move.Magnitude > 0 then
         local spd = math.max(h.WalkSpeed, 9)
-        god.cf = CFrame.new(god.cf.Position + move.Unit * (spd * dt)) * rot
-    else
-        god.cf = CFrame.new(god.cf.Position) * rot
+        god.cf = CFrame.new(god.cf.Position + move.Unit * (spd * dt))
     end
 
-    local now = os.clock()
+    if now >= god.reanchor then
+        god.reanchor = now + math.max(0.05, S.chaosInterval)
+        if S.chaosAmp > 0 or S.chaosVert > 0 then
+            local a = math.random() * math.pi * 2
+            local rad = math.sqrt(math.random()) * S.chaosAmp
+            god.off = Vector3.new(math.cos(a) * rad, (math.random() * 2 - 1) * S.chaosVert, math.sin(a) * rad)
+        else
+            local j = S.cellJitter
+            god.off = Vector3.new((math.random() * 2 - 1) * j, 0, (math.random() * 2 - 1) * j)
+        end
+    end
+
+    local base = god.cf.Position
     if now - god.lastRecal > 0.25 then
         god.lastRecal = now
-        local fy = floorYAt(god.cf.Position)
+        local fy = floorYAt(base, math.abs(S.godDepth) + 80)
         if fy then god.floorY = fy end
     end
 
     local depth = S.godDepth
     if S.godAuto and god.floorY then
-        depth = math.clamp(2.6 + (r.Position.Y - god.floorY), 3.5, 7.5)
+        depth += math.clamp((r.Position.Y - god.floorY) - 3, -2, 3)
     end
 
-    local cellY = (god.floorY or (r.Position.Y - 3)) - depth
-    god.surf = Vector3.new(god.cf.Position.X, (god.floorY or r.Position.Y), god.cf.Position.Z)
+    local osc = math.sin(now * 2.9) * S.godOsc
+    local ground = god.floorY or r.Position.Y
+    local cell = Vector3.new(
+        base.X + god.off.X,
+        ground - depth + osc + god.off.Y,
+        base.Z + god.off.Z)
+    god.surf = Vector3.new(base.X, ground, base.Z)
+    god.lift = god.surf - cell
 
-    -- snap back if the game teleported us above the cell
-    if r.Position.Y > cellY + 18 then
-        god.cf = CFrame.new(r.Position) * rot
-        god.floorY = floorYAt(r.Position)
+    if math.abs(r.Position.Y - ground) > 14 and math.abs(r.Position.Y - cell.Y) > 20 then
+        god.cf = CFrame.new(r.Position)
+        god.floorY = floorYAt(r.Position, 120)
     end
+
+    r.CFrame = CFrame.new(cell) * rot
 
     r.AssemblyLinearVelocity = Vector3.zero
     r.AssemblyAngularVelocity = Vector3.zero
-    r.CFrame = CFrame.new(god.cf.Position.X, cellY, god.cf.Position.Z) * rot
 
     if S.godHide and now > god.nextHide then
         god.nextHide = now + 0.4
@@ -503179,12 +503229,88 @@ local function godStep(dt)
             end
         end
     end
+
 end
 
 track(lp.CharacterAdded:Connect(function()
     task.wait(0.45)
-    if S.god then S.god = false godEnable() end
+    if S.god then godDisable(true) godEnable() end
 end))
+
+
+-- ==================================================================
+--  TARGET STATE
+-- ==================================================================
+local MELEE = { "sword", "katana", "scythe", "hammer", "bat", "knife", "fist", "axe", "spear", "club" }
+
+local function equippedName()
+    local c = character()
+    local t = c and c:FindFirstChildOfClass("Tool")
+    return t and t.Name:lower() or ""
+end
+
+local function isMelee()
+    local n = equippedName()
+    for _, k in ipairs(MELEE) do if n:find(k) then return true end end
+    return false
+end
+
+local function isDeflecting(pl)
+    local c = pl.Character
+    if not c then return false end
+    local kat = c:FindFirstChild("Katana")
+    local d = kat and (kat:FindFirstChild("Deflecting") or kat:FindFirstChild("Parrying"))
+    return d ~= nil and d.Value == true
+end
+
+local function isSwinging(pl)
+    local t = shotAt[pl]
+    if t and os.clock() - t < 0.45 then return true end
+    local c = pl.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    if not h then return false end
+    local ok, tracks = pcall(function() return h:GetPlayingAnimationTracks() end)
+    if not ok or not tracks then return false end
+    for _, tr in ipairs(tracks) do
+        local n = (tr.Animation and tr.Animation.Name or ""):lower()
+        if n:find("slash") or n:find("swing") or n:find("attack") or n:find("sword") then
+            if tr.Length > 0 and tr.TimePosition < tr.Length * 0.75 then return true end
+        end
+    end
+    return false
+end
+
+local function shielded(pl, origin)
+    local c = pl.Character
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    if not r then return false end
+    if not (c:FindFirstChild("Riot Shield") or c:FindFirstChild("Shield")) then return false end
+    return r.CFrame.LookVector:Dot((origin - r.Position).Unit) < -0.15
+end
+
+local function aimPart(origin, pl)
+    local c = pl.Character
+    if not c then return nil end
+    local hrp = c:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local head = c:FindFirstChild("Head")
+    local torso = c:FindFirstChild("UpperTorso") or c:FindFirstChild("Torso")
+
+    local order = {}
+    local function add(p) if p then table.insert(order, p) end end
+    if S.hitbox == "Head" then add(head) add(torso) add(hrp)
+    elseif S.hitbox == "Torso" then add(torso) add(hrp) add(head)
+    elseif (hrp.Position - origin).Magnitude < 28 then add(head) add(torso) add(hrp)
+    else add(torso) add(hrp) add(head) end
+
+    local fallback
+    for _, part in ipairs(order) do
+        fallback = fallback or part
+        if not S.wallCheck or visible(origin, part.Position, c) then return part end
+    end
+    return fallback
+end
+
 
 -- ==================================================================
 --  BAITING
@@ -503192,6 +503318,7 @@ end))
 local bait = {
     target = nil, prof = 1, t = 0, window = 0, taken = 0, dealt = 0,
     lastHP = nil, tHP = nil, dwell = 0, nextMove = 0,
+    flipT = 0, sign = 1, swingCheck = nil, swingT = 0,
     scores = { 0, 0, 0, 0, 0 }, counts = { 1, 1, 1, 1, 1 }, memory = {},
 }
 
@@ -503213,10 +503340,9 @@ local function baitTarget()
             local h = pl.Character:FindFirstChildOfClass("Humanoid")
             if r and h and h.Health > 0 then
                 local d = (r.Position - my.Position).Magnitude
-                if d <= 34 then
-                    local kat = pl.Character:FindFirstChild("Katana")
-                    local defl = kat and kat:FindFirstChild("Deflecting") and kat.Deflecting.Value == true
-                    local sc = d + (defl and 6 or 0) - (PRIORITY[pl.UserId] and 20 or 0)
+                if d <= 40 then
+                    local sc = d - (PRIORITY[pl.UserId] and 20 or 0)
+                    if isDeflecting(pl) then sc -= 4 end
                     if sc < bestScore then best, bestScore = { pl = pl, root = r }, sc end
                 end
             end
@@ -503226,9 +503352,9 @@ local function baitTarget()
 end
 
 local function baitEnable()
-    local nativeToggle = rawget(env, "Toggles")
-    if type(nativeToggle) == "table" and nativeToggle.ragebot_baiting
-        and nativeToggle.ragebot_baiting.Value then return end
+    local toggles = rawget(env, "Toggles")
+    if type(toggles) == "table" and toggles.ragebot_baiting
+        and toggles.ragebot_baiting.Value then return end
     S.bait = true
 end
 local function baitDisable()
@@ -503238,7 +503364,6 @@ local function baitDisable()
     if h then pcall(function() h:Move(Vector3.zero, false) end) end
 end
 env.__UECP_BAIT_SET = function(on) if on then baitEnable() else baitDisable() end end
-
 local function baitStep(dt)
     if not S.bait then baitDir = nil return end
     local my, h = rootPart(), humanoid()
@@ -503252,6 +503377,7 @@ local function baitStep(dt)
         return
     end
 
+    local now = os.clock()
     if not bait.target or bait.target.pl ~= tgt.pl then
         bait.target = tgt
         bait.t, bait.window, bait.taken, bait.dealt = 0, 0, 0, 0
@@ -503259,12 +503385,17 @@ local function baitStep(dt)
         local th = tgt.root.Parent and tgt.root.Parent:FindFirstChildOfClass("Humanoid")
         bait.tHP = th and th.Health
         bait.prof = bait.memory[tgt.pl.UserId] or 1
-        bait.dwell = 0
+        bait.dwell, bait.flipT, bait.swingCheck = 0, 0, nil
     end
 
     bait.t += dt
     bait.dwell += dt
     bait.window += dt
+
+    if isSwinging(tgt.pl) and now - bait.swingT > 0.45 then
+        bait.swingT = now
+        bait.swingCheck = { hp = h.Health, at = now }
+    end
 
     if bait.lastHP and h.Health < bait.lastHP then bait.taken += bait.lastHP - h.Health end
     bait.lastHP = h.Health
@@ -503275,8 +503406,10 @@ local function baitStep(dt)
     end
 
     if bait.window >= 1.2 or bait.taken >= h.MaxHealth * 0.28 then
+        local whiff = (bait.swingCheck and bait.swingCheck.hp == h.Health) and 0.35 or 0
         local reward = math.clamp(
-            (bait.dealt / math.max(1, h.MaxHealth)) - 0.7 * (bait.taken / math.max(1, h.MaxHealth)), -1, 1)
+            (bait.dealt / math.max(1, h.MaxHealth))
+            - 0.7 * (bait.taken / math.max(1, h.MaxHealth)) + whiff, -1, 1)
         bait.scores[bait.prof] = bait.scores[bait.prof] * 0.75 + reward * 0.25
         bait.counts[bait.prof] += 1
         local total = 0
@@ -503290,203 +503423,60 @@ local function baitStep(dt)
             bait.prof, bait.dwell = pick, 0
             bait.memory[tgt.pl.UserId] = pick
         end
-        bait.window, bait.taken, bait.dealt = 0, 0, 0
+        bait.window, bait.taken, bait.dealt, bait.swingCheck = 0, 0, 0, nil
+    end
+
+    bait.flipT -= dt
+    if bait.flipT <= 0 then
+        bait.flipT = 0.22 + math.random() * 0.22
+        bait.sign = (math.random() < 0.5) and -1 or 1
     end
 
     local toT = (tgt.root.Position - my.Position) * Vector3.new(1, 0, 1)
     local dist = toT.Magnitude
     local toward = dist > 0.1 and toT.Unit or Vector3.zero
-    local perp = Vector3.new(-toward.Z, 0, toward.X)
+    local perp = Vector3.new(-toward.Z, 0, toward.X) * bait.sign
 
-    local hold = 7.0 / math.max(0.35, S.aggression)
+    local hold = S.hold / math.max(0.4, S.aggression)
+    if S.counterNebula then
+        if isDeflecting(tgt.pl) then hold += 3.5
+        elseif isSwinging(tgt.pl) then hold += 2.0
+        else hold -= 2.5 end
+    end
     if h.Health < h.MaxHealth * 0.35 then hold += 3.5 end
+    hold = math.clamp(hold, 3, 22)
 
-    local desired = tgt.root.Position + toward * -hold + perp * PROFILES[bait.prof].f(bait.t)
+    local profile = bait.prof
+    if S.baitMode ~= "Adaptive" then
+        for i, option in ipairs(PROFILES) do
+            if option.name == S.baitMode then profile = i break end
+        end
+    end
+    local wobble = PROFILES[profile].f(bait.t)
+    if S.counterNebula then wobble += math.sin(bait.t * 9) * 1.4 end
+
+    local desired = tgt.root.Position + toward * -hold + perp * wobble
     local delta = Vector3.new(desired.X - my.Position.X, 0, desired.Z - my.Position.Z)
+
+    if S.jumpBait and h:GetState() == Enum.HumanoidStateType.Running and isSwinging(tgt.pl) then
+        pcall(function() h:ChangeState(Enum.HumanoidStateType.Jumping) end)
+    end
 
     if delta.Magnitude > 1.2 then
         baitDir = delta.Unit
-        if not S.god and os.clock() >= bait.nextMove then
-            bait.nextMove = os.clock() + 0.05
+        if not S.god and now >= bait.nextMove then
+            bait.nextMove = now + 0.05
             h:Move(baitDir, false)
         end
     else
         baitDir = nil
-        if not S.god and os.clock() >= bait.nextMove then
-            bait.nextMove = os.clock() + 0.05
+        if not S.god and now >= bait.nextMove then
+            bait.nextMove = now + 0.05
             h:Move(Vector3.zero, false)
         end
     end
 end
 
--- ==================================================================
---  RAGEBOT ASSIST
--- ==================================================================
-local inHook = false
-local pick = { t = 0, tgt = nil, origin = nil }
-
-local function hitPart(pl)
-    local c = pl.Character
-    if not c then return nil end
-    return c:FindFirstChild("Head") or c:FindFirstChild("HumanoidRootPart")
-end
-
-local function isDeflecting(pl)
-    local c = pl.Character
-    if not c then return false end
-    local kat = c:FindFirstChild("Katana")
-    local d = kat and kat:FindFirstChild("Deflecting")
-    return d ~= nil and d.Value == true
-end
-
-local function shielded(pl, origin)
-    local c = pl.Character
-    local r = c and c:FindFirstChild("HumanoidRootPart")
-    if not r then return false end
-    if not (c:FindFirstChild("Riot Shield") or c:FindFirstChild("Shield")) then return false end
-    return r.CFrame.LookVector:Dot((origin - r.Position).Unit) < -0.15
-end
-
-local function visible(from, to, targetChar)
-    return workspace:Raycast(from, to - from, rayFilter(targetChar)) == nil
-end
-
-local function pickTarget(origin)
-    local my, c = rootPart(), workspace.CurrentCamera
-    if not (my and c) then return nil end
-    local center = c.ViewportSize / 2
-    local best, bestScore = nil, math.huge
-    local now = os.clock()
-
-    for _, pl in ipairs(Players:GetPlayers()) do
-        if pl ~= lp and pl.Character then
-            local h = pl.Character:FindFirstChildOfClass("Humanoid")
-            local r = pl.Character:FindFirstChild("HumanoidRootPart")
-            if h and r and h.Health > 0 then
-                local dist = (r.Position - my.Position).Magnitude
-                if dist <= 500 then
-                    local part = hitPart(pl)
-                    local skip = part == nil
-                    if not skip and S.avoidDeflect and isDeflecting(pl) then skip = true end
-                    if not skip and S.avoidShield and shielded(pl, origin) then skip = true end
-                    if not skip then
-                        local sp, on = c:WorldToViewportPoint(r.Position)
-                        local fovDist = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-                        if on and fovDist <= S.fov then
-                            local score
-                            if S.mode == "Lowest Health" then score = h.Health * 10
-                            elseif S.mode == "Closest" then score = dist
-                            elseif S.mode == "Crosshair" then score = fovDist
-                            else score = h.Health * 0.6 + dist * 0.25 + fovDist * 0.35 end
-                            if PRIORITY[pl.UserId] then score -= 400 end
-                            if S.sticky and pick.tgt and pick.tgt.pl == pl then
-                                score *= (1 - math.clamp(S.stickiness, 0, 95) / 100)
-                            end
-                            if S.wallCheck and not visible(origin, part.Position, pl.Character) then
-                                score += 250
-                            end
-                            if score < bestScore then
-                                best, bestScore = { pl = pl, root = r, part = part }, score
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return best
-end
-
--- cached target: at most 20 full scans per second
-local function currentTarget(origin)
-    local now = os.clock()
-    if pick.tgt and now - pick.t < 0.05 and pick.origin
-        and (pick.origin - origin).Magnitude < 10 and pick.tgt.part
-        and pick.tgt.part.Parent then
-        return pick.tgt
-    end
-    local tgt = pickTarget(origin)
-    pick.t, pick.tgt, pick.origin = now, tgt, origin
-    return tgt
-end
-
-local function perturb(dir, deg)
-    if deg <= 0 then return dir end
-    local a = math.random() * math.pi * 2
-    local r = math.rad(deg) * math.sqrt(math.random())
-    local up = math.abs(dir.Y) > 0.99 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)
-    local right = dir:Cross(up)
-    if right.Magnitude < 1e-4 then right = Vector3.new(1, 0, 0) end
-    right = right.Unit
-    local up2 = right:Cross(dir).Unit
-    return (dir + right * (math.cos(a) * r) + up2 * (math.sin(a) * r)).Unit
-end
-
-local function computeDir(origin, fallback, len)
-    local tgt = currentTarget(origin)
-    if not tgt then return fallback end
-    local aim = tgt.part.Position
-    if S.predict > 0 then
-        aim = aim + tgt.root.AssemblyLinearVelocity * ((aim - origin).Magnitude / 900) * S.predict
-    end
-    local dir = aim - origin
-    if dir.Magnitude < 1e-3 then return fallback end
-    dir = dir.Unit
-    if math.random(1, 100) > S.hitChance then
-        dir = perturb(dir, math.max(0.25, S.spread))
-    else
-        dir = perturb(dir, S.spread * 0.12)
-    end
-    return dir
-end
-
--- The native script owns weapon raycasts. Installing a second global
--- __namecall interceptor on startup can interfere with the existing owner.
--- Combat+ Assist remains disabled until a native integration API is available.
-
--- ==================================================================
---  INDICATORS
--- ==================================================================
-local draw = {}
-local function newDrawing(k)
-    if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then return nil end
-    local ok, d = pcall(Drawing.new, k)
-    return ok and d or nil
-end
-
-local function ensure()
-    if not draw.g then
-        draw.g = newDrawing("Text")
-        if draw.g then
-            draw.g.Size, draw.g.Center, draw.g.Outline, draw.g.Font = 14, true, true, 2
-            draw.g.Color = Color3.fromRGB(120, 200, 255)
-        end
-    end
-    if not draw.b then
-        draw.b = newDrawing("Text")
-        if draw.b then
-            draw.b.Size, draw.b.Center, draw.b.Outline, draw.b.Font = 14, true, true, 2
-            draw.b.Color = Color3.fromRGB(255, 190, 80)
-        end
-    end
-end
-
-local function place(ind, ch, text, offY)
-    if not ind then return end
-    local c = workspace.CurrentCamera
-    if not (ch and c) then ind.Visible = false return end
-    local r = ch:FindFirstChild("HumanoidRootPart")
-    if not r then ind.Visible = false return end
-    local sp, on = c:WorldToViewportPoint(r.Position + Vector3.new(0, offY, 0))
-    if not on then ind.Visible = false return end
-    ind.Position, ind.Text, ind.Visible = Vector2.new(sp.X, sp.Y), text, true
-end
-
-local function indicatorStep()
-    ensure()
-    place(draw.g, (S.god and S.indGod) and character() or nil, "god mode", 3.6)
-    place(draw.b, (S.bait and S.indBait) and character() or nil, "bait: " .. PROFILES[bait.prof].name, 3.0)
-end
 
 -- ==================================================================
 --  LOOPS
@@ -503495,6 +503485,9 @@ local lastT = os.clock()
 track(RunService.Stepped:Connect(function(_, dt)
     if not lp.Parent then return end
     dt = math.clamp(dt, 0, 0.1)
+    local toggles = rawget(env, "Toggles")
+    if S.god and type(toggles) == "table" and toggles.ragebot_god_mode
+        and toggles.ragebot_god_mode.Value then godDisable() end
     if S.god then pcall(godStep, dt) end
 end))
 
@@ -503503,53 +503496,57 @@ track(RunService.Heartbeat:Connect(function()
     local dt = math.clamp(now - lastT, 0, 0.1)
     lastT = now
     if not lp.Parent then return end
+    local toggles = rawget(env, "Toggles")
+    if S.bait and type(toggles) == "table" and toggles.ragebot_baiting
+        and toggles.ragebot_baiting.Value then baitDisable() end
     if S.bait then pcall(baitStep, dt) end
-    if S.god or S.bait then pcall(indicatorStep) end
 end))
 
+
 -- ==================================================================
---  UI
+--  UI: reuse the native ragebot settings group, no new section.
 -- ==================================================================
 task.spawn(function()
     local deadline = os.clock() + 12
-    local tab
-    while os.clock() < deadline and not tab do
-        local tabs = rawget(env, "__MUE_TABS")
-        if type(tabs) == "table" then
-            for k, v in pairs(tabs) do
-                if type(k) == "string" and k:lower():find("rage") then tab = v break end
-            end
-        end
+    local group = rawget(env, "__UECP_RAGE_GROUP")
+    while not group and os.clock() < deadline do
         task.wait(0.25)
+        group = rawget(env, "__UECP_RAGE_GROUP")
     end
-    if not tab then return end
-    local g = rawget(env, "__UECP_RAGE_GROUP")
-    if not g then return end
+    if not group then
+        warn("[UE Combat+] native ragebot settings group unavailable")
+        return
+    end
 
-    g:AddToggle("uecp_god", { Text = "God Mode+", Default = false,
+    group:AddToggle("uecp_god", { Text = "God Mode+", Default = false,
         Callback = function(v) env.__UECP_GOD_SET(v) end })
-    g:AddSlider("uecp_depth", { Text = "Cell Depth", Min = 3, Max = 12, Default = 5.5, Rounding = 1,
-        Callback = function(v) S.godDepth = v end })
-    g:AddToggle("uecp_auto", { Text = "Auto Depth", Default = true,
+    group:AddSlider("uecp_depth", { Text = "Cell Depth", Min = 3, Max = 40, Default = 16,
+        Rounding = 1, Callback = function(v) S.godDepth = v end })
+    group:AddSlider("uecp_osc", { Text = "Vertical Oscillation", Min = 0, Max = 8, Default = 3.5,
+        Rounding = 1, Callback = function(v) S.godOsc = v end })
+    group:AddSlider("uecp_jit", { Text = "Horizontal Jitter", Min = 0, Max = 4, Default = 1.2,
+        Rounding = 1, Callback = function(v) S.cellJitter = v end })
+    group:AddToggle("uecp_auto", { Text = "Auto Depth", Default = true,
         Callback = function(v) S.godAuto = v end })
-    g:AddToggle("uecp_hide", { Text = "Hide Own Body", Default = true,
+    group:AddToggle("uecp_hide", { Text = "Hide Own Body", Default = true,
         Callback = function(v) S.godHide = v end })
-
-    g:AddToggle("uecp_bait", { Text = "Baiting+", Default = false,
+    group:AddToggle("uecp_bait", { Text = "Baiting+", Default = false,
         Callback = function(v) env.__UECP_BAIT_SET(v) end })
-    g:AddDropdown("uecp_baitmode", { Text = "Bait Style",
-        Values = { "Adaptive", "Hold", "Weave", "Feint", "Orbit", "Backpedal" }, Default = "Adaptive",
-        Callback = function(v) S.baitMode = v end })
-    g:AddSlider("uecp_aggr", { Text = "Aggression", Min = 0.4, Max = 2.5, Default = 1.0, Rounding = 1,
-        Callback = function(v) S.aggression = v end })
-    g:AddBlank(4)
+    group:AddDropdown("uecp_baitmode", { Text = "Bait Style",
+        Values = { "Adaptive", "Hold", "Weave", "Feint", "Orbit", "Backpedal" },
+        Default = "Adaptive", Callback = function(v) S.baitMode = v end })
+    group:AddSlider("uecp_hold", { Text = "Bait Distance", Min = 4, Max = 20, Default = 9,
+        Callback = function(v) S.hold = v end })
+    group:AddSlider("uecp_aggr", { Text = "Aggression", Min = 0.4, Max = 2.5,
+        Default = 1.0, Rounding = 1, Callback = function(v) S.aggression = v end })
+    group:AddToggle("uecp_jumpbait", { Text = "Jump Bait", Default = false,
+        Callback = function(v) S.jumpBait = v end })
 end)
 
 -- ==================================================================
---  PANIC / UNLOAD
+--  TEARDOWN
 -- ==================================================================
 env.__UECP_PANIC = function()
-    S.assist = false
     godDisable()
     baitDisable()
 end
@@ -503559,7 +503556,6 @@ env.__UECP_UNLOAD = function()
     baitDisable()
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     table.clear(conns)
-    for _, d in pairs(draw) do if d then pcall(function() d:Remove() end) end end
     rawset(env, "\0UECP2", nil)
     rawset(env, "__UECP_GOD_SET", nil)
     rawset(env, "__UECP_BAIT_SET", nil)
@@ -503568,8 +503564,8 @@ env.__UECP_UNLOAD = function()
     rawset(env, "__UECP_PRIORITY", nil)
     rawset(env, "__UECP_SET_PRIORITY", nil)
 end
+print("[UE Combat+] v1.4 integrated movement loaded")
 
-print("[UE Combat+] v1.1 loaded")
 end
 
 return result
