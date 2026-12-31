@@ -2993,6 +2993,7 @@ function Native.toggle(captures)
         capture01:Resize()
 
         capture00.ColorPickerCount = 0
+        capture00.CheckboxFrame = capture02
         capture00.ToggleRegion = capture10
         capture00.TextLabel = capture08
         capture00.Container = capture12
@@ -501174,8 +501175,10 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         local glowColor1 = Color3.fromRGB(100, 185, 255)
                         local glowColor2 = Color3.fromRGB(225, 100, 255)
                         local glowFlow, glowAnimation, glowSpeed = 'Solid', 'Breathing', 45
-                        local glowTargets = { Window = true, Toggles = true, Sliders = true, Text = true }
-                        local widgetStrokes, lastWidgetScan = {}, -math.huge
+                        local glowTargets = { Window = true, Toggles = true, Sliders = true, Text = false }
+                        local widgetGlows, lastWidgetScan = {}, -math.huge
+                        local textTargets = setmetatable({}, { __mode = 'k' })
+                        local textAdded, textRemoving
                         local waveOn, waveMode, waveSpeed = false, 'Wave', 40
                         local applying = false
                         local strokes = {}
@@ -501215,10 +501218,12 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
 
                         local function wantGlow() return glowOn or waveOn end
                         local function windowGlowRequested()
-                            return waveOn or (glowOn and glowTargets.Window)
+                            if glowOn then return glowTargets.Window end
+                            return waveOn
                         end
                         local function addGlow(frame)
-                            if not windowGlowRequested() or strokes[frame] or not frame or not frame.Parent or not frame:IsA('GuiObject') then return end
+                            if not frame or strokes[frame] or not frame.Parent or not screenGui.Parent
+                                or not frame:IsA('GuiObject') then return end
                             local halo = Instance.new('ScreenGui')
                             halo.Name = 'DevKageNeonHalo'
                             halo.Enabled = false
@@ -501253,16 +501258,6 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 strokes[frame] = nil
                             end
                         end
-                        local function removeWidgetGlow()
-                            for frame, item in pairs(widgetStrokes) do
-                                pcall(function() item.stroke:Destroy() end)
-                                widgetStrokes[frame] = nil
-                            end
-                        end
-                        local function removeGlow()
-                            removeWindowGlow()
-                            removeWidgetGlow()
-                        end
                         local function windowFrame()
                             local ok, sides = pcall(settingsTab.GetSides, settingsTab)
                             local a = ok and type(sides) == 'table' and sides.Left or nil
@@ -501272,91 +501267,181 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             return frame.Parent == screenGui and frame or nil
                         end
                         local function currentlyVisible(inst)
+                            local position, size = inst.AbsolutePosition, inst.AbsoluteSize
+                            if size.X <= 0 or size.Y <= 0 then return false end
                             local ancestor = inst
                             while ancestor and ancestor ~= screenGui do
-                                if ancestor:IsA('GuiObject') and not ancestor.Visible then return false end
+                                if ancestor:IsA('GuiObject') then
+                                    if not ancestor.Visible then return false end
+                                    if ancestor ~= inst and ancestor.ClipsDescendants then
+                                        local origin, bounds = ancestor.AbsolutePosition, ancestor.AbsoluteSize
+                                        if position.X + size.X <= origin.X or position.X >= origin.X + bounds.X
+                                            or position.Y + size.Y <= origin.Y or position.Y >= origin.Y + bounds.Y then
+                                            return false
+                                        end
+                                    end
+                                end
                                 ancestor = ancestor.Parent
                             end
                             return ancestor == screenGui
                         end
-                        local function toggleFace(control)
-                            local region = type(control) == 'table' and control.ToggleRegion or nil
-                            if typeof(region) ~= 'Instance' or not region:IsA('GuiObject') then return nil end
-                            local choice, smallest = nil, math.huge
-                            for _, child in ipairs(region:GetDescendants()) do
-                                if child:IsA('Frame') or child:IsA('TextButton') then
-                                    local sz = child.AbsoluteSize
-                                    if sz.X >= 9 and sz.X <= 30 and sz.Y >= 9 and sz.Y <= 30
-                                        and child.BackgroundTransparency < 0.96 then
-                                        local area = sz.X * sz.Y
-                                        if area < smallest then choice, smallest = child, area end
+                        local function trackText(inst)
+                            if inst:IsA('TextLabel') or inst:IsA('TextButton') or inst:IsA('TextBox') then
+                                textTargets[inst] = true
+                            end
+                        end
+                        local function stopTextTracking()
+                            if textAdded then textAdded:Disconnect(); textAdded = nil end
+                            if textRemoving then textRemoving:Disconnect(); textRemoving = nil end
+                            table.clear(textTargets)
+                        end
+                        local function startTextTracking()
+                            if textAdded then return end
+                            textAdded = screenGui.DescendantAdded:Connect(trackText)
+                            textRemoving = screenGui.DescendantRemoving:Connect(function(inst)
+                                textTargets[inst] = nil
+                            end)
+                            -- CreateLabel already records its labels in the theme registry.
+                            for _, entry in pairs(library.Registry or {}) do
+                                if typeof(entry.Instance) == 'Instance' then trackText(entry.Instance) end
+                            end
+                            local ok, descendants = pcall(screenGui.GetDescendants, screenGui)
+                            if ok then
+                                for _, inst in ipairs(descendants) do trackText(inst) end
+                            end
+                        end
+                        local function newGlowStroke(parent, mode)
+                            local stroke = Instance.new('UIStroke')
+                            stroke.Name = 'DevKageControlGlow'
+                            stroke.ApplyStrokeMode = mode
+                            stroke.LineJoinMode = Enum.LineJoinMode.Round
+                            stroke.Transparency = 1
+                            stroke.Parent = parent
+                            return stroke
+                        end
+                        local function createWidgetGlow(inst, kind)
+                            local item = { kind = kind }
+                            if kind == 'Text' then
+                                local stroke = inst:FindFirstChildOfClass('UIStroke')
+                                if stroke and stroke.ApplyStrokeMode ~= Enum.ApplyStrokeMode.Contextual then
+                                    stroke = nil
+                                    for _, child in ipairs(inst:GetChildren()) do
+                                        if child:IsA('UIStroke') and child.ApplyStrokeMode == Enum.ApplyStrokeMode.Contextual then
+                                            stroke = child
+                                            break
+                                        end
                                     end
                                 end
+                                if stroke then
+                                    -- Reuse the black text outline so it cannot cover the glow.
+                                    item.original = {
+                                        Color = stroke.Color, Thickness = stroke.Thickness,
+                                        Transparency = stroke.Transparency, Enabled = stroke.Enabled,
+                                    }
+                                    item.stroke = stroke
+                                    stroke.Enabled = true
+                                else
+                                    item.stroke = newGlowStroke(inst, Enum.ApplyStrokeMode.Contextual)
+                                end
+                                item.textStrokeTransparency = inst.TextStrokeTransparency
+                                inst.TextStrokeTransparency = 1
+                                return item
                             end
-                            return choice or region
+
+                            item.stroke = newGlowStroke(inst, Enum.ApplyStrokeMode.Border)
+                            item.falloff = {}
+                            if not inst.ClipsDescendants and not inst:FindFirstChildWhichIsA('UILayout') then
+                                local shell = Instance.new('Frame')
+                                shell.Name = 'DevKageGlowFalloff'
+                                shell.BackgroundTransparency = 1
+                                shell.BorderSizePixel = 0
+                                shell.Active = false
+                                shell.Selectable = false
+                                shell.Size = UDim2.fromScale(1, 1)
+                                shell.ZIndex = inst.ZIndex
+                                for index = 1, 2 do
+                                    local layer = Instance.new('Frame')
+                                    layer.BackgroundTransparency = 1
+                                    layer.BorderSizePixel = 0
+                                    layer.Active = false
+                                    layer.Selectable = false
+                                    layer.Size = UDim2.fromScale(1, 1)
+                                    layer.ZIndex = inst.ZIndex
+                                    layer.Parent = shell
+                                    item.falloff[index] = newGlowStroke(layer, Enum.ApplyStrokeMode.Border)
+                                end
+                                shell.Parent = inst
+                                item.shell = shell
+                            end
+                            return item
+                        end
+                        local function removeWidgetEffect(inst, item)
+                            if item.original then
+                                if item.stroke.Parent == inst then
+                                    for property, value in pairs(item.original) do item.stroke[property] = value end
+                                end
+                            else
+                                item.stroke:Destroy()
+                            end
+                            if item.textStrokeTransparency ~= nil and inst.Parent
+                                and inst.TextStrokeTransparency == 1 then
+                                inst.TextStrokeTransparency = item.textStrokeTransparency
+                            end
+                            if item.shell then item.shell:Destroy() end
+                        end
+                        local function removeGlow()
+                            removeWindowGlow()
+                            stopTextTracking()
+                            for inst, item in pairs(widgetGlows) do
+                                removeWidgetEffect(inst, item)
+                                widgetGlows[inst] = nil
+                            end
                         end
                         local function refreshWidgetGlow()
-                            if not glowOn then removeWidgetGlow(); return end
                             local desired = {}
-                            local count = 0
-                            local function include(inst, kind, limit)
-                                if count >= limit or typeof(inst) ~= 'Instance' or not inst.Parent
-                                    or not inst:IsA('GuiObject') or not currentlyVisible(inst) then return end
-                                if desired[inst] then return end
-                                desired[inst] = kind
-                                count += 1
-                            end
-                            if glowTargets.Toggles then
-                                for _, control in pairs(registry('Toggles')) do
-                                    include(toggleFace(control), 'Toggles', 240)
+                            if glowOn and glowTargets.Text then startTextTracking()
+                            else stopTextTracking() end
+                            local function include(inst, kind)
+                                if typeof(inst) == 'Instance' and inst:IsA('GuiObject') and inst.Parent
+                                    and not desired[inst] and currentlyVisible(inst) then
+                                    desired[inst] = kind
                                 end
                             end
-                            if glowTargets.Sliders then
-                                for _, control in pairs(registry('Options')) do
-                                    local holder = type(control) == 'table' and control.HolderFrame or nil
-                                    include(holder, 'Sliders', 390)
+                            if glowOn and screenGui.Enabled then
+                                if glowTargets.Toggles then
+                                    for _, toggle in pairs(registry('Toggles')) do
+                                        if type(toggle) == 'table' then include(toggle.CheckboxFrame, 'Toggles') end
+                                    end
                                 end
-                            end
-                            if glowTargets.Text then
-                                local window = windowFrame()
-                                if window then
-                                    for _, child in ipairs(window:GetDescendants()) do
-                                        if child:IsA('TextLabel') and child.Text ~= '' then
-                                            include(child, 'Text', 650)
+                                if glowTargets.Sliders then
+                                    for _, option in pairs(registry('Options')) do
+                                        if type(option) == 'table' then include(option.HolderFrame, 'Sliders') end
+                                    end
+                                end
+                                if glowTargets.Text then
+                                    for inst in pairs(textTargets) do
+                                        if inst.TextTransparency < 1 and (inst.Text ~= ''
+                                            or inst:IsA('TextBox') and inst.PlaceholderText ~= '') then
+                                            include(inst, 'Text')
                                         end
                                     end
                                 end
                             end
-                            for inst, item in pairs(widgetStrokes) do
-                                if not desired[inst] or not inst.Parent or not item.stroke.Parent then
-                                    pcall(function() item.stroke:Destroy() end)
-                                    widgetStrokes[inst] = nil
+                            for inst, item in pairs(widgetGlows) do
+                                if desired[inst] ~= item.kind or item.stroke.Parent ~= inst then
+                                    removeWidgetEffect(inst, item)
+                                    widgetGlows[inst] = nil
                                 end
                             end
                             for inst, kind in pairs(desired) do
-                                if not widgetStrokes[inst] then
-                                    local stroke = Instance.new('UIStroke')
-                                    stroke.Name = 'DevKageControlGlow'
-                                    stroke.Color = glowColor1
-                                    stroke.Thickness = kind == 'Text' and 1.35 or 2
-                                    stroke.Transparency = 0.5
-                                    stroke.LineJoinMode = Enum.LineJoinMode.Round
-                                    if kind == 'Text' then
-                                        stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
-                                    else
-                                        stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-                                    end
-                                    stroke.Parent = inst
-                                    widgetStrokes[inst] = {stroke=stroke, kind=kind}
-                                end
+                                if not widgetGlows[inst] then widgetGlows[inst] = createWidgetGlow(inst, kind) end
                             end
                         end
                         local function applyGlowAll()
-                            local window = windowFrame()
-                            if windowGlowRequested() and window then addGlow(window)
+                            local window = windowGlowRequested() and windowFrame()
+                            if window then addGlow(window)
                             else removeWindowGlow() end
-                            if glowOn then refreshWidgetGlow()
-                            else removeWidgetGlow() end
+                            refreshWidgetGlow()
                         end
 
                         local function lerpC(a, b, t) return a:Lerp(b, math.clamp(t, 0, 1)) end
@@ -501392,8 +501477,6 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             elseif glowAnimation == 'Flicker' then
                                 local noise = (math.sin(phase * 33) * math.sin(phase * 71) + 1) / 2
                                 return 0.65 + 0.35 * noise
-                            elseif glowAnimation == 'Sweep' then
-                                return 0.60 + 0.40 * (math.sin(phase * 5) + 1) / 2
                             end
                             return 1
                         end
@@ -501410,7 +501493,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             end
                             return glowColor1
                         end
-                        local function glowGradientAt(now)
+                        local function glowGradient(color)
                             if glowFlow == 'Rainbow' then
                                 return ColorSequence.new({
                                     ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 55, 120)),
@@ -501432,16 +501515,26 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                     ColorSequenceKeypoint.new(1, c1),
                                 })
                             end
-                            return ColorSequence.new(glowColorAt(now))
+                            if glowAnimation == 'Sweep' then
+                                local dim = color:Lerp(Color3.new(0, 0, 0), 0.62)
+                                return ColorSequence.new({
+                                    ColorSequenceKeypoint.new(0, dim),
+                                    ColorSequenceKeypoint.new(0.55, color),
+                                    ColorSequenceKeypoint.new(1, dim),
+                                })
+                            end
+                        end
+                        local function paintStroke(stroke, color, opacity)
+                            if stroke.Color ~= color then stroke.Color = color end
+                            local transparency = 1 - math.clamp(opacity, 0, 1)
+                            if stroke.Transparency ~= transparency then stroke.Transparency = transparency end
                         end
                         local function updateGradients(now)
                             local waveOnly = waveOn and not glowOn
                             local color = waveOnly and curAccent() or glowColorAt(now)
-                            local strength = glowStrength(now) * glowIntensity / 100
-                            local gradient = waveOnly and ColorSequence.new(color) or glowGradientAt(now)
-                            local rotate = glowAnimation == 'Sweep' or glowFlow == 'Rainbow'
-                                or glowFlow == 'Two Color' or glowFlow == 'Wave Sync'
-                            local rotation = rotate and ((now * glowSpeed * 1.4) % 360) or 0
+                            local strength = (waveOnly and 1 or glowStrength(now)) * glowIntensity / 100
+                            local gradient = next(strokes) and not waveOnly and glowGradient(color) or nil
+                            local rotation = (now * glowSpeed * 1.4) % 360
                             for frame, halo in pairs(strokes) do
                                 if not frame.Parent or not windowGlowRequested() then
                                     halo.gui:Destroy()
@@ -501459,24 +501552,44 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                             layer.corner.CornerRadius = UDim.new(0, radius + 3)
                                         end
                                         layer.frame.BackgroundTransparency = 1 - strength * 0.18 * math.exp(-layer.step * layer.step / 110)
-                                        layer.frame.BackgroundColor3 = color
-                                        layer.gradient.Color = gradient
-                                        layer.gradient.Enabled = not waveOnly and (glowFlow == 'Rainbow'
-                                            or glowFlow == 'Two Color' or glowFlow == 'Wave Sync')
-                                        layer.gradient.Rotation = rotation
+                                        layer.frame.BackgroundColor3 = gradient and Color3.new(1, 1, 1) or color
+                                        layer.gradient.Enabled = gradient ~= nil
+                                        if gradient then
+                                            layer.gradient.Color = gradient
+                                            layer.gradient.Rotation = rotation
+                                        end
                                     end
                                     halo.position, halo.size, halo.spread = position, size, glowSize
                                 end
                             end
-                            for inst, item in pairs(widgetStrokes) do
-                                if not inst.Parent or not item.stroke.Parent then
-                                    widgetStrokes[inst] = nil
-                                else
+                            for inst, item in pairs(widgetGlows) do
+                                if inst.Parent and item.stroke.Parent == inst then
+                                    local opacity = strength
+                                    if glowAnimation == 'Sweep' then
+                                        local at = inst.AbsolutePosition
+                                        opacity = opacity * (0.52 + 0.48 * (math.sin(now * glowSpeed * 0.06
+                                            - (at.X + at.Y) / 160) + 1) / 2)
+                                    end
                                     local isText = item.kind == 'Text'
-                                    item.stroke.Color = color
-                                    item.stroke.Thickness = (isText and 1.2 or 1.5 + glowSize * 0.16)
-                                        * (0.75 + 0.25 * glowStrength(now))
-                                    item.stroke.Transparency = math.clamp(1 - strength * (isText and 0.73 or 0.88), 0.08, 0.97)
+                                    if item.size ~= glowSize then
+                                        -- Keep text stroke thickness fixed through animations.
+                                        item.stroke.Thickness = isText and (1.3 + glowSize * 0.26)
+                                            or (1 + glowSize * 0.18)
+                                        if item.falloff then
+                                            for index, stroke in ipairs(item.falloff) do
+                                                stroke.Thickness = 1.5 + index * (1 + glowSize * 0.43)
+                                            end
+                                        end
+                                        item.size = glowSize
+                                    end
+                                    paintStroke(item.stroke, color, opacity * (isText and 0.96 or 0.76))
+                                    if item.falloff then
+                                        local falloff = 0.28
+                                        for _, stroke in ipairs(item.falloff) do
+                                            paintStroke(stroke, color, opacity * falloff)
+                                            falloff = falloff * 0.34
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -501486,7 +501599,7 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                             if now - lastTick < 0.03 then return end
                             lastTick = now
                             if wantGlow() then
-                                if glowOn and now - lastWidgetScan > 0.85 then
+                                if glowOn and now - lastWidgetScan >= 0.25 then
                                     lastWidgetScan = now
                                     refreshWidgetGlow()
                                 end
@@ -501532,11 +501645,8 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                                 if v then
                                     if rainbowT and rainbowT.Value then rainbowT:SetValue(false) end
                                     if typeof(library.AccentColor) == 'Color3' then baseAccent = library.AccentColor end
-                                    applyGlowAll()
-                                else
-                                    applyAccent(baseAccent)
-                                    if not glowOn then removeGlow() end
-                                end
+                                else applyAccent(baseAccent) end
+                                applyGlowAll()
                                 updateConn()
                             end,
                         })
@@ -501554,14 +501664,12 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         wDep:SetupDependencies({ { waveT, true } })
 
                         glowT = addToggle(box, 'DE_UIGlow', {
-                            Text = 'UI Glow', Default = false, Tooltip = 'Soft animated RGB halo around the window.',
+                            Text = 'UI Glow', Default = false, Tooltip = 'Soft glow on the selected UI elements.',
                             Callback = function(v)
                                 v = v == true
                                 if v == glowOn then return end
                                 glowOn = v
-                                if v then applyGlowAll()
-                                elseif not waveOn then removeGlow()
-                                else removeWidgetGlow() end
+                                applyGlowAll()
                                 updateConn()
                             end,
                         })
@@ -501577,11 +501685,14 @@ local __mue_addon_ok, __mue_addon_err = pcall(function()
                         end)
                         local gDep = box:AddDependencyBox()
                         addDropdown(gDep, 'DE_GlowTargets', {
-                            Text = 'Glow Elements', Multi = true,
+                            Text = 'Glow Elements', Multi = true, AllowNull = true,
                             Values = { 'Window', 'Toggles', 'Sliders', 'Text' },
-                            Default = { Window = true, Toggles = true, Sliders = true, Text = true },
+                            Default = { 'Window', 'Toggles', 'Sliders' },
+                            Tooltip = 'Toggles lights the checkbox. Select Text to light the names.',
                             Callback = function(v)
-                                for k in pairs(glowTargets) do glowTargets[k] = v[k] == true end
+                                for k in pairs(glowTargets) do
+                                    glowTargets[k] = type(v) == 'table' and v[k] == true
+                                end
                                 if glowOn or waveOn then applyGlowAll() end
                             end,
                         })
@@ -502240,57 +502351,181 @@ task.spawn(function()
             updateStatus()
         end
     end)
-    local badgeObjects = setmetatable({}, {__mode = 'k'})
-    local badgeRoots = setmetatable({}, {__mode = 'k'})
+    local badgeSlots = setmetatable({}, {__mode = 'k'})
+    local badgeGui, badgeGuiConnection
+    local badgeIcon, badgeLayoutConnections = nil, {}
     local badgeStatus, lastBadgeStatus
-    local function watchBadge(object)
-        if not object:IsA('GuiObject') then return end
-        local name = object.Name:lower():gsub('[^%w]', '')
-        if name == 'verified' or name == 'verifiedbadge' or name == 'verifiedicon' then
-            badgeObjects[object] = badgeObjects[object] or {}
+    local badgeUserId = tostring(player.UserId)
+    local badgeUsername, badgeDisplayName = player.Name:lower(), player.DisplayName:lower()
+    local function watchBadgeSlot(object)
+        if object.Name == 'PlayerListSlot' and object:IsA('GuiObject') then
+            badgeSlots[object] = true
         end
     end
-    local function ownsBadge(object)
-        local row = object:FindFirstAncestor('PlayerListSlot')
-        if not row then return false end
-        local owner = row:GetAttribute('UserId')
-        if owner ~= nil then return tostring(owner) == tostring(player.UserId) end
-        local frame = row:FindFirstChild('Player')
-        if not frame then return false end
-        for _, label in ipairs(frame:GetDescendants()) do
-            if label:IsA('TextLabel') then
+    local function attachBadgeGui(gui)
+        if badgeGui == gui then return end
+        if badgeGuiConnection then badgeGuiConnection:Disconnect(); badgeGuiConnection = nil end
+        table.clear(badgeSlots)
+        badgeGui = gui
+        if not gui then return end
+        badgeGuiConnection = gui.DescendantAdded:Connect(watchBadgeSlot)
+        for _, object in ipairs(gui:GetDescendants()) do watchBadgeSlot(object) end
+    end
+    local function badgeNameLabel(row, displayNameIsUnique, usernameIsUnambiguous)
+        local nameArea = row:FindFirstChild('Player')
+        local owner = row:GetAttribute('UserId') or (nameArea and nameArea:GetAttribute('UserId'))
+        if owner ~= nil and tostring(owner) ~= badgeUserId then return nil end
+        if not nameArea and owner == nil then return nil end
+        nameArea = nameArea or row
+        local bestLabel, bestScore
+        for _, label in ipairs(nameArea:GetDescendants()) do
+            if label:IsA('TextLabel') or label:IsA('TextButton') then
                 local entry = cache[label]
-                local text = entry and entry.original or label.Text
-                text = text:gsub('<[^>]*>', '')
-                if text == player.Name or text == '@' .. player.Name then return true end
+                local original = entry and entry.original or label.Text
+                local plain = original:gsub('<[^>]*>', ''):match('^%s*(.-)%s*$'):lower()
+                local role = label.Name:lower():gsub('[^%w]', '')
+                local score
+                if plain == '@' .. badgeUsername or plain == badgeUsername
+                    and (owner ~= nil or role == 'username' or usernameIsUnambiguous) then
+                    score = 3
+                elseif (owner ~= nil or displayNameIsUnique) and plain == badgeDisplayName then
+                    score = 2
+                elseif owner ~= nil and (role == 'name' or role == 'username' or role == 'displayname') then
+                    score = 1
+                end
+                if score then
+                    score = score + (owner ~= nil and 4 or 0)
+                    if label.Visible and label.TextTransparency < 1 then score = score + 2 end
+                    if not bestScore or score > bestScore then bestLabel, bestScore = label, score end
+                end
+            end
+        end
+        return bestLabel, bestScore, nameArea
+    end
+    local function hasNativeBadge(row)
+        for _, object in ipairs(row:GetDescendants()) do
+            if object:IsA('ImageLabel') or object:IsA('ImageButton') then
+                local name = object.Name:lower():gsub('[^%w]', '')
+                if (name == 'verified' or name == 'verifiedbadge' or name == 'verifiedicon')
+                    and object.Image ~= '' and object.IsLoaded and object.ImageTransparency < 1 then
+                    local ancestor = object
+                    while ancestor ~= row and ancestor and ancestor:IsA('GuiObject') and ancestor.Visible do
+                        ancestor = ancestor.Parent
+                    end
+                    if ancestor == row then return true end
+                end
             end
         end
         return false
     end
-    local function updateBadge()
-        local gui = player:FindFirstChildOfClass('PlayerGui')
-        if gui and not badgeRoots[gui] then
-            badgeRoots[gui] = true
-            for _, object in ipairs(gui:GetDescendants()) do watchBadge(object) end
-            connections[#connections + 1] = gui.DescendantAdded:Connect(watchBadge)
+    local function removeLocalBadge()
+        for _, connection in ipairs(badgeLayoutConnections) do connection:Disconnect() end
+        table.clear(badgeLayoutConnections)
+        if badgeIcon then badgeIcon:Destroy(); badgeIcon = nil end
+    end
+    local function layoutLocalBadge(icon, label, nameArea)
+        local bounds = label.AbsoluteSize
+        if bounds.X <= 0 or bounds.Y <= 0 then icon.Visible = false; return end
+        local size = math.clamp(math.floor(math.min(bounds.Y, label.TextBounds.Y) * 0.78), 9, 14)
+        local width = math.min(label.TextBounds.X, bounds.X)
+        local left = 0
+        if label.TextXAlignment == Enum.TextXAlignment.Center then
+            left = (bounds.X - width) / 2
+        elseif label.TextXAlignment == Enum.TextXAlignment.Right then
+            left = bounds.X - width
         end
-        local matched = 0
-        for object, entry in pairs(badgeObjects) do
-            if not object.Parent then
-                badgeObjects[object] = nil
-            elseif extra.verified and ownsBadge(object) then
-                if not entry.applied then entry.original = object.Visible end
-                entry.applied = true
-                if not object.Visible then object.Visible = true end
-                matched = matched + 1
-            elseif entry.applied then
-                object.Visible = entry.original
-                entry.applied = false
+        local minX, maxX = 0, bounds.X
+        local labelX = label.AbsolutePosition.X
+        if not label.ClipsDescendants and nameArea:IsA('GuiObject') then
+            minX = math.min(0, nameArea.AbsolutePosition.X - labelX)
+            maxX = math.max(bounds.X, nameArea.AbsolutePosition.X + nameArea.AbsoluteSize.X - labelX)
+        end
+        local ancestor = label.Parent
+        while ancestor and ancestor:IsA('GuiObject') do
+            if ancestor.ClipsDescendants then
+                local clipStart = ancestor.AbsolutePosition.X - labelX
+                minX = math.max(minX, clipStart)
+                maxX = math.min(maxX, clipStart + ancestor.AbsoluteSize.X)
+            end
+            ancestor = ancestor.Parent
+        end
+        local x = left + width + 3
+        if x + size > maxX and left - size - 3 >= minX then x = left - size - 3 end
+        x = math.clamp(x, minX, math.max(minX, maxX - size))
+        icon.Size = UDim2.fromScale(size / bounds.X, size / bounds.Y)
+        icon.Position = UDim2.fromScale(x / bounds.X, 0.5)
+        icon.ZIndex = label.ZIndex + 1
+        icon.Visible = true
+    end
+    local function showLocalBadge(label, nameArea)
+        if not badgeIcon or badgeIcon.Parent ~= label then
+            removeLocalBadge()
+            local icon = Instance.new('Frame')
+            icon.Name = 'DevKageLocalBadge'
+            icon.BackgroundColor3 = Color3.fromRGB(41, 154, 250)
+            icon.BorderSizePixel = 0
+            icon.AnchorPoint = Vector2.new(0, 0.5)
+            icon.Active, icon.Selectable, icon.Visible = false, false, false
+            local corner = Instance.new('UICorner')
+            corner.CornerRadius = UDim.new(0.5, 0)
+            corner.Parent = icon
+            -- Draw the checkmark locally so a missing image asset cannot hide it.
+            for _, segment in ipairs({ {0.34, 0.61, 0.28, 44}, {0.60, 0.53, 0.49, -47} }) do
+                local line = Instance.new('Frame')
+                line.BorderSizePixel = 0
+                line.BackgroundColor3 = Color3.new(1, 1, 1)
+                line.AnchorPoint = Vector2.new(0.5, 0.5)
+                line.Position = UDim2.fromScale(segment[1], segment[2])
+                line.Size = UDim2.fromScale(segment[3], 0.14)
+                line.Rotation = segment[4]
+                line.ZIndex = label.ZIndex + 2
+                line.Parent = icon
+            end
+            badgeIcon = icon
+            icon.Parent = label
+            for _, property in ipairs({ 'AbsoluteSize', 'TextBounds' }) do
+                badgeLayoutConnections[#badgeLayoutConnections + 1] = label:GetPropertyChangedSignal(property):Connect(function()
+                    if icon.Parent == label then layoutLocalBadge(icon, label, nameArea) end
+                end)
             end
         end
+        layoutLocalBadge(badgeIcon, label, nameArea)
+    end
+    local function updateBadge()
         local message = 'badge: off'
-        if extra.verified then
-            message = matched > 0 and 'badge: local icon shown' or 'badge: local icon unavailable'
+        local gui = extra.verified and player:FindFirstChildOfClass('PlayerGui') or nil
+        attachBadgeGui(gui)
+        local selectedRow, selectedLabel, selectedArea, selectedScore
+        if gui then
+            local displayNameIsUnique, usernameIsUnambiguous = true, true
+            for _, other in ipairs(players:GetPlayers()) do
+                if other ~= player then
+                    local name, display = other.Name:lower(), other.DisplayName:lower()
+                    if display == badgeDisplayName or name == badgeDisplayName then displayNameIsUnique = false end
+                    if display == badgeUsername then usernameIsUnambiguous = false end
+                end
+            end
+            for row in pairs(badgeSlots) do
+                if not row:IsDescendantOf(gui) then
+                    badgeSlots[row] = nil
+                else
+                    local label, score, area = badgeNameLabel(row, displayNameIsUnique, usernameIsUnambiguous)
+                    if label then
+                        if row.Visible and row.AbsoluteSize.X > 0 then score = score + 2 end
+                        if not selectedScore or score > selectedScore then
+                            selectedRow, selectedLabel, selectedArea, selectedScore = row, label, area, score
+                        end
+                    end
+                end
+            end
+        end
+        if selectedRow then
+            if hasNativeBadge(selectedRow) then removeLocalBadge()
+            else showLocalBadge(selectedLabel, selectedArea) end
+            message = 'badge: local icon enabled'
+        else
+            removeLocalBadge()
+            if extra.verified then message = 'badge: waiting for your player list row' end
         end
         if badgeStatus and lastBadgeStatus ~= message then
             lastBadgeStatus = message
@@ -502299,7 +502534,10 @@ task.spawn(function()
     end
     info:AddToggle('spoof_nametag', {Text='nametag spoof', Default=false, Callback=function(v) extra.status=v updateStatus() end})
     info:AddDropdown('spoof_nametag_status', {Text='name status', Values={'Prime','Contraband'}, Default=1, Callback=function(v) extra.statusValue=v if extra.status then updateStatus() end end})
-    info:AddToggle('spoof_verified_badge', {Text='verified badge', Default=false, Callback=function(v) extra.verified=v updateBadge() end})
+    info:AddToggle('spoof_verified_badge', {
+        Text = 'verified badge', Default = false, Tooltip = 'Show a local checkmark beside your name in the player list.',
+        Callback = function(v) extra.verified = v == true; updateBadge() end,
+    })
     badgeStatus = info:AddLabel('badge: off', true)
     info:AddToggle('spoof_ping', {Text='ping spoof', Default=false, Callback=function(v) extra.ping=v resolveDetails() end})
     info:AddInput('spoof_ping_value', {Text='ping', Default='20', Numeric=true, Finished=false, Callback=function(v)
@@ -502322,9 +502560,8 @@ task.spawn(function()
         connections[#connections + 1] = library.ScreenGui.Destroying:Connect(function()
             extra.region, extra.ping, extra.verified, extra.status = false, false, false, false
             badgeStatus = nil
-            for object, entry in pairs(badgeObjects) do
-                if object.Parent and entry.applied then object.Visible = entry.original end
-            end
+            attachBadgeGui(nil)
+            removeLocalBadge()
             for label, entry in pairs(detailLabels) do
                 if label.Parent and label.Text == entry.last then label.Text = entry.original end
             end
